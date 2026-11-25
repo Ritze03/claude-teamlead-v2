@@ -11,7 +11,7 @@ Two front ends over the same core:
 
 Commands: add, update, remove, list, status, check, render, clean, drop,
           forget, hold, release, held, held-noted, ledger, orphans, refused, heavy-check,
-          worker-start, worker-stop.
+          restamp, worker-start, worker-stop.
   Read-only: list, status, held, ledger, orphans, refused.  Everything else writes and goes
   through _cli_write_project: refused for a worker (cwd in an agent worktree of
   the project whose board it is) and for a blank/valueless --project.  `check` is the
@@ -351,12 +351,95 @@ _PHASE_RE = re.compile(r"^\|\s*(?:—|-)\s*\|\s*\*\*")
 _STAGE_RE = re.compile(r">\s*\*\*Stage\s+(\d+)\*\*", re.I)
 
 
-def plan_merged(db: dict) -> set[str]:
-    """Plan refs whose every board row is merged. A ref with no row is not here."""
+def _active_plan(project=None):
+    """(path, mtime in whole seconds) of the plan in .state/active-plan, None when there is
+    no pointer or it is empty. The pointer is written once, at stage 2 of the plan skill,
+    and nothing rewrites it while the plan is alive, so its mtime is when this plan began."""
+    ap = root(project) / ".state" / "active-plan"
+    try:
+        path = ap.read_text().strip()
+        mtime = ap.stat().st_mtime_ns // 10**9
+    except OSError:
+        return None
+    return (pathlib.Path(path), mtime) if path else None
+
+
+def _created_secs(t: dict):
+    """A row's `created` (UTC, one-second granularity: 2026-11-25T10:00:00Z) as epoch seconds, None
+    when it is missing or does not parse."""
+    try:
+        return int(datetime.datetime.strptime(t.get("created"), "%Y-%m-%dT%H:%M:%SZ")
+                   .replace(tzinfo=datetime.timezone.utc).timestamp())
+    except (TypeError, ValueError):
+        return None
+
+
+def plan_rows(db: dict, project=None, active=None) -> list[dict]:
+    """GH#33: THE one place that decides which rows are steps of the ACTIVE plan. Every plan
+    numbers its steps from I1, and a row stores only `plan: I1`, so the finished plan's merged
+    rows would otherwise satisfy the next plan's same-named steps. A row added while a plan was
+    active carries that plan's file name (`plan_file`, stamped by op_add/_update): it counts when
+    the name is the active plan's. An unstamped row with a plan ref (it predates the stamp, or was
+    added with no plan active) counts only when created at or after the active-plan pointer was
+    written; the compare is in whole seconds, so a row made in the same second counts. An unstamped
+    row whose `created` is missing or unreadable does not count: nothing shows it belongs to this
+    plan, and an uncounted step only gets asked for again, where a counted one can end the plan.
+    With no active plan there is nothing to scope by and every row with a plan ref counts (the
+    consumers all run with an active plan, so this is only the fallback)."""
+    rows = [t for t in db["tasks"] if t.get("plan")]
+    ap = active if active is not None else _active_plan(project)
+    if ap is None:
+        return rows
+    name, since = ap[0].name, ap[1]
+    out = []
+    for t in rows:
+        if t.get("plan_file"):
+            if t["plan_file"] == name:
+                out.append(t)
+        else:
+            c = _created_secs(t)
+            if c is not None and c >= since:
+                out.append(t)
+    return out
+
+
+def _stamp(t: dict, project=None) -> None:
+    """Stamp a row that has a plan ref with the active plan's file name; no active plan, or no
+    plan ref: no stamp (an old stamp goes too, it would name the wrong plan). Callers cannot set
+    `plan_file`: it is not an op_add/_update parameter."""
+    ap = _active_plan(project)
+    if t.get("plan") and ap:
+        t["plan_file"] = ap[0].name
+    else:
+        t.pop("plan_file", None)
+
+
+def restamp(plan_path, new_name: str, project=None) -> int:
+    """plan-archive.sh: the archived plan's rows take the archived file's name, so a later plan
+    with the same file name does not inherit them. When the plan is the active one the rows are
+    those plan_rows counts (unstamped ones included, evaluated before the pointer is removed);
+    otherwise only rows stamped with its own file name. Strict load: a board that does not parse
+    is never overwritten. Returns the number of rows changed."""
+    with _board_lock(project):
+        db = load(project, strict=True)
+        ap = _active_plan(project)
+        if ap and os.path.realpath(ap[0]) == os.path.realpath(plan_path):
+            rows = plan_rows(db, project, ap)
+        else:
+            own = pathlib.Path(plan_path).name
+            rows = [t for t in db["tasks"] if t.get("plan") and t.get("plan_file") == own]
+        for t in rows:
+            t["plan_file"] = new_name
+        if rows:
+            save(db, project)
+    return len(rows)
+
+
+def plan_merged(db: dict, project=None) -> set[str]:
+    """Plan refs whose every board row of the active plan is merged. A ref with no row is not here."""
     states: dict[str, list[str]] = {}
-    for t in db["tasks"]:
-        if t.get("plan"):
-            states.setdefault(t["plan"], []).append(t["state"])
+    for t in plan_rows(db, project):
+        states.setdefault(t["plan"], []).append(t["state"])
     return {i for i, st in states.items() if all(x == "merged" for x in st)}
 
 
@@ -381,8 +464,8 @@ def plan_progress(db: dict, project=None, plan_text: str = "", accepted_path=Non
                 label; a table without phase rows is ONE group with label ""
       names     the label of each group, the 1-based number when it has none
       waves     {wave number: [steps]} for the wave-by-wave unphased check_plan
-      boarded   plan refs that have at least one board row
-      merged    plan refs whose every row is merged (plan_merged)
+      boarded   plan refs that have at least one board row OF THE ACTIVE PLAN (plan_rows)
+      merged    plan refs whose every row of the active plan is merged (plan_merged)
       accepted  steps in .state/phase-accepted (written by plan-scope.py snap while
                 the header sits at stage 6/7), default <project>/.state/phase-accepted
       current   index of the CURRENT group: the first one holding a step that is not
@@ -413,13 +496,14 @@ def plan_progress(db: dict, project=None, plan_text: str = "", accepted_path=Non
             cur["steps"].append(m.group(2))
             waves.setdefault(int(m.group(1)), []).append(m.group(2))
     groups = [g for g in groups if g["steps"]]
-    merged = plan_merged(db)
+    rows = plan_rows(db, project)
+    merged = plan_merged(db, project)
     if accepted_path is None:
         accepted_path = root(project) / ".state" / "phase-accepted"
     accepted = read_accepted(accepted_path)
     out = {"phased": phased, "groups": groups, "waves": waves,
            "names": [g["label"] or str(n + 1) for n, g in enumerate(groups)],
-           "boarded": {t["plan"] for t in db["tasks"] if t.get("plan")},
+           "boarded": {t["plan"] for t in rows},
            "merged": merged, "accepted": accepted,
            "current": None, "under_test": None, "scope": None}
     if not groups:
@@ -488,7 +572,7 @@ def check_plan(db: dict, project=None) -> list[str]:
     if not waves:
         return []
 
-    merged_states = {t["plan"]: t["state"] for t in db["tasks"] if t.get("plan")}
+    merged_states = {t["plan"]: t["state"] for t in plan_rows(db, project)}
 
     def fully_merged(steps):
         return all(merged_states.get(i) == "merged" for i in steps)
@@ -666,6 +750,7 @@ def op_add(db, task, agent=None, owns=None, plan=None, blocked_by=None, heavy=No
          "notes": None, "worker": None, "created": now(), "updated": now()}
     if _truthy(heavy):                  # absent = false: old rows and boards carry no field
         t["heavy"] = True
+    _stamp(t, _CTX["project"])          # GH#33: which plan this step belongs to
     db["next_id"] += 1
     db["tasks"].append(t)
     return t
@@ -751,6 +836,8 @@ def _update(db, id, enforce_heavy, **kw):
             for k in ("task", "agent", "state", "branch", "plan", "notes", "worker"):
                 if kw.get(k) is not None:
                     t[k] = kw[k]
+            if kw.get("plan") is not None:
+                _stamp(t, _CTX["project"])          # GH#33: setting plan re-stamps the row
             if kw.get("owns") is not None:
                 t["owns"] = _norm_owns(kw["owns"])
             if kw.get("blocked_by") is not None:
@@ -1488,6 +1575,7 @@ def _call(name, args):
     if name == "board_add":
         _refuse_if_worker()                       # belt-and-braces: board-fence.sh already fences this
         proj = _write_project(None)
+        _CTX["project"] = proj                     # GH#33: op_add stamps from this project's active-plan
         with _board_lock(proj):                    # D5: this is the lead's primary write path too
             added = []
             db = load(proj)
@@ -1726,6 +1814,13 @@ def main(argv):
         if msg:
             print(msg)
             return 3
+    elif cmd == "restamp":                      # plan-archive.sh (GH#33): the archived plan's rows take its new name
+        proj = _cli_write_project(proj)
+        if not kw.get("file") or not kw.get("to"):
+            print("usage: board.py restamp --file <plan file> --to <archived file name> --project DIR",
+                  file=sys.stderr)
+            return 1
+        print(f"restamped {restamp(kw['file'], kw['to'], proj)} row(s)")
     elif cmd == "forget":
         proj = _cli_write_project(proj, hook_ok=True)    # restore.sh's session-start sweep
         print(json.dumps(forget(pos or ["all"], proj,
@@ -1761,7 +1856,7 @@ def main(argv):
         print(f"unknown command {cmd}")
         print("commands: add, update, remove, list, status, check, render, clean, "
               "drop, forget, hold, release, held, held-noted, ledger, orphans, heavy-check, "
-              "worker-start, worker-stop")
+              "restamp, worker-start, worker-stop")
         return 1
     return 0
 

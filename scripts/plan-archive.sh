@@ -9,6 +9,7 @@
 # whole point, and a rule that lives only in the skill text erodes. --abandon is the
 # way out for a plan that was dropped rather than finished, and says so in the name.
 # --abandon also runs `board.py forget` to close out any workers still outstanding.
+# Both restamp the plan's board rows with the archived file's name (board.py restamp, GH#33).
 set -uo pipefail
 plan="${1:-}"; shift || true
 proj="$PWD"; abandon=""
@@ -71,7 +72,16 @@ if [ -f "$pidf" ]; then
   rm -f "$pidf"
 fi
 
+planabs=$(realpath "$plan" 2>/dev/null || printf '%s' "$plan")
 mv "$plan" "$out"
+# GH#33: the plan's board rows take the archived file's name, so a later plan with the same file
+# name does not inherit them (its step ids start at I1 again). Must run before active-plan is
+# removed below: the rows that counted for the active plan are told apart by it. No board, or a
+# restamp that fails: warn and carry on, archiving never depends on it.
+if [ -f "$state/board.json" ]; then
+  python3 "$(dirname "$0")/board.py" restamp --project "$proj" --file "$planabs" --to "$(basename "$out")" >/dev/null 2>&1 \
+    || echo "plan-archive: board.py restamp failed — the plan's board rows keep the old plan name (continuing with archive)" >&2
+fi
 rm -f "$state/active-plan" "$state/plan-watch" "$state/plan-touched" "$state/plan-offer-pending" "$state/phase-accepted" \
       "$state/snap/$(basename "$plan")" 2>/dev/null
 

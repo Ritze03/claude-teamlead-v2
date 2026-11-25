@@ -239,7 +239,10 @@ merge your line back in, write. Observed today.
 `.claude/teamlead/.state/plugin-root`, and the injected state block prints it. Use it.
 
 Write the plan's absolute path to `.claude/teamlead/.state/active-plan` at stage 2, so a
-session that resumes after a compaction is told which plan is live. In the same step delete
+session that resumes after a compaction is told which plan is live. Write it once and do not rewrite or `touch` it
+while the plan lives: board rows carry the plan's file name, and a row from before that
+existed counts for this plan only if it was created after the pointer was written
+(`board.py`'s `plan_rows`). Do not rename a plan file mid-flight or move an archived one back. In the same step delete
 `.claude/teamlead/.state/phase-accepted`: it holds the previous plan's accepted step ids, and a
 new plan reuses I1.., so a stale file makes phase A look accepted (the state block would say
 "phase B of 2").
@@ -744,7 +747,8 @@ $(cat .claude/teamlead/.state/plugin-root)/scripts/plan-archive.sh <plan-file> -
 ```
 
 It datestamps the file into `.claude/teamlead/plan/done/YYYY-MM-DD-<topic>.md`,
-stops the watcher, and clears `active-plan`, `phase-accepted` and the snapshot. Say where it went.
+stops the watcher, and clears `active-plan`, `phase-accepted` and the snapshot. It also gives the plan's
+board rows the archived file's name, so a later plan with the same file name starts clean. Say where it went.
 
 It **refuses** a plan with an unticked `Done when` box, or with no criteria at all —
 step 1–3 above are not optional, and filing a plan away is exactly how the last

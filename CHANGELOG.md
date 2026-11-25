@@ -4,6 +4,16 @@ Newest first. One line per change, commit id at the end.
 
 Versioning: every push that changes what users get bumps `.claude-plugin/plugin.json` and adds an entry here.
 
+## 2.13.1 — 2026-11-25
+
+Rows of a finished plan no longer count as steps of the next plan (#33).
+
+- Fix (#33): a board row stored only `plan: I1`, not which plan, and every plan numbers its steps from I1, so merged rows of a finished plan satisfied a new plan's same-named steps. At Stage 5 with nothing boarded, the Stop gate demanded Stage 6; `check_plan` did not report the unboarded steps; `plan-scope.py snap` recorded the old ids as accepted; the `phase:`/`next:` lines and the status line named the wrong phase.
+- A row added with `plan:` (`board_add`, CLI `add`) or given one by `update` is stamped with the active plan's file name (`plan_file`, from `.state/active-plan`; no active plan, no stamp; callers cannot set it). One helper, `plan_rows()` in `board.py`, decides which rows are the active plan's, and `plan_merged`, `plan_progress` (`boarded`), `check_plan` and `plan-scope.py snap` all use it: a stamped row counts when its stamp is the active plan's file name; an unstamped row (from before this version, or added with no plan active) counts only when its `created` is at or after the mtime of `.state/active-plan` (UTC, compared in whole seconds, so a row made in the same second counts), and not at all when `created` is missing or unreadable. Rows made by an older version mid-plan keep counting as long as the pointer is not rewritten, which nothing does while a plan lives.
+- `plan-archive.sh` (normal and `--abandon`) restamps the archived plan's rows with the archived file's name through a new `board.py restamp --file <plan> --to <name>` (board lock, the usual write guards, strict load so a damaged `board.json` is never overwritten), so a later plan with the same file name does not inherit them. The rows that counted for the active plan are chosen before `active-plan` is removed; a plan that is not the active one restamps only rows stamped with its own name. No board, or a restamp that fails: it warns and archives anyway.
+- Skill and docs: the plan skill says not to rewrite `active-plan` or rename a plan mid-flight; `docs/enforcement.md` describes the stamp, `plan_rows` and `restamp`. Not supported: re-opening an archived plan, renaming a plan mid-flight (the stamps would stop matching).
+- test: 2009 checks.
+
 ## 2.13.0 — 2026-11-25
 
 An unattended run no longer starts two heavy workers at once, standing rules survive a compaction, and a resume says which `running` rows lost their workers (#32).

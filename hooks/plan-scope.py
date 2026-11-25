@@ -35,7 +35,7 @@ spec.loader.exec_module(b)
 
 db = b.load(proj)
 if mode == "snap":
-    acc = b.read_accepted(accf) | b.plan_merged(db)
+    acc = b.read_accepted(accf) | b.plan_merged(db, proj)
     pathlib.Path(accf).write_text(" ".join(sorted(acc)) + "\n")
     sys.exit(0)
 

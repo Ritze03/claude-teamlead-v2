@@ -5421,6 +5421,164 @@ grep -q 'constraints.md' "$CLAUDE_PLUGIN_ROOT/README.md" && grep -q 'Heavy rows'
 check "plugin.json is 2.13.0 or later and has a CHANGELOG entry" "$(v=$(jq -r .version "$CLAUDE_PLUGIN_ROOT/.claude-plugin/plugin.json"); grep -c "^## $v " "$CLAUDE_PLUGIN_ROOT/CHANGELOG.md")" 1
 # --- GH#32 end
 
+echo "== GH#33: rows of an earlier plan do not count as steps of the active plan =="
+# Every plan numbers its steps I1.., and a row stores only `plan: I1`. Rows of a finished plan (still on the
+# board, merged) used to satisfy the next plan's same-named steps: the gate demanded Stage 6, check_plan hid the
+# unboarded steps, and plan-scope.py snap recorded the old ids as accepted. A row now carries the active plan's
+# file name (`plan_file`); an unstamped row counts only when created at or after .state/active-plan was written.
+# (G6HEAD, the stage-5 plan header with the wave table's head, is defined by the check 6 tests above.)
+g33=$T/g33; g33s=$g33/.claude/teamlead/.state; g33f=$g33/.claude/teamlead/plan/topic.md
+mkdir -p $g33/.claude/teamlead/plan $g33s; : > $g33s/active
+git -C $g33 init -q; git -C $g33 config user.email t@t.t; git -C $g33 config user.name t
+echo a > $g33/a.txt; git -C $g33 add -A >/dev/null; git -C $g33 commit -qm init >/dev/null
+g33run(){ echo '{"hook_event_name":"Stop","cwd":"'$g33'","stop_hook_active":false}' | "$H/gate.sh" >"$T/g33out" 2>&1; echo $?; }
+g33s6(){ g33run >/dev/null; grep -q 'set the header to Stage 6' "$T/g33out" && echo fires || echo quiet; }
+g33add(){ python3 "$B" add --project $g33 --task "t$1" --agent tl-sonnet-low --owns src/$1 --plan $1 >/dev/null; }
+g33set(){ python3 "$B" update --project $g33 --id "$1" --state "$2" >/dev/null; }
+g33reset(){ rm -f $g33s/board.json $g33/.claude/teamlead/board.md $g33s/phase-accepted $g33s/plan-stage $g33s/plan-offer-pending $g33s/active-plan; }
+g33field(){ python3 -c "import json;print(json.load(open('$g33s/board.json'))['tasks'][$1-1].get('$2','-'))"; }
+g33patch(){   # g33patch <row id> <key> <value|-> : set a field on a board row ("-" removes it)
+  python3 - "$g33s/board.json" "$1" "$2" "$3" <<'PY'
+import json, sys
+p, i, k, v = sys.argv[1:5]; d = json.load(open(p))
+for t in d["tasks"]:
+    if t["id"] == int(i):
+        t.pop(k, None) if v == "-" else t.__setitem__(k, v)
+json.dump(d, open(p, "w"), indent=2)
+PY
+}
+g33plan(){ printf "$G6HEAD"'| 1 | I1 | a — **D1** | `tl-sonnet-low` | src/I1 | — |\n| 2 | I2 | b — **D1** | `tl-sonnet-low` | src/I2 | — |\n| 3 | I3 | c — **D1** | `tl-sonnet-low` | src/I3 | — |\n| 4 | I4 | d — **D1** | `tl-sonnet-low` | src/I4 | — |\n| 5 | I5 | e — **D1** | `tl-sonnet-low` | src/I5 | — |\n' > $g33f; echo "$g33f" > $g33s/active-plan; }
+# The issue: a finished plan's I1..I5 merged on the board (no active plan when they were added), a new plan with
+# the same ids at Stage 5, nothing boarded.
+g33reset
+for i in 1 2 3 4 5; do g33add I$i; g33set $i merged; g33patch $i created 2026-01-01T00:00:00Z; done
+g33plan; : > $g33s/plan-offer-pending
+check "GH#33 old merged I1..I5, new plan at stage 5, offer pending: no Stage 6 demand" "$(g33s6)" quiet
+check "  and the gate stays quiet (exit 0)" "$(g33run)" 0
+rm -f $g33s/plan-offer-pending
+check "GH#33 same, offer not pending: no Stage 6 demand" "$(g33s6)" quiet
+check "  the gate still blocks, for the unboarded step" "$(g33run)" 2
+check "  check_plan names I1 as having no board task" "$(grep -c 'plan step I1 has no board task' "$T/g33out")" 1
+# the new plan's own rows, added while it is active, count: merged -> Stage 6 as before
+for i in 1 2 3 4 5; do g33add I$i; done
+check "  the new rows carry the active plan's file name" "$(g33field 6 plan_file)" topic.md
+check "  all five boarded, not merged: exit 0" "$(g33run)" 0
+for i in 6 7 8 9 10; do g33set $i merged; done
+check "GH#33 the new plan's own rows all merged: Stage 6 is demanded" "$(g33s6)" fires
+# phased plan with old rows: A = I1,I2   B = I3
+g33reset
+for i in 1 2 3; do g33add I$i; g33set $i merged; g33patch $i created 2026-01-01T00:00:00Z; done
+printf "$G6HEAD"'| — | **A** | **First** | | | |\n| 1 | I1 | a — **D1** | `tl-sonnet-low` | src/I1 | — |\n| 1 | I2 | b — **D1** | `tl-sonnet-low` | src/I2 | — |\n| — | **B** | **Second** | | | |\n| 2 | I3 | c — **D1** | `tl-sonnet-low` | src/I3 | — |\n' > $g33f; echo "$g33f" > $g33s/active-plan
+g33sc(){ python3 "$H/plan-scope.py" "$B" $g33 $g33f $g33s/phase-accepted "$@"; }
+check "GH#33 phased, old merged I1..I3: stage 6 names phase A, not B (nothing is merged for this plan)" "$(g33sc info 6)" "2|1|A|B|I1–I2"
+g33sc snap
+check "  snap records no old ids as accepted" "$(wc -w < $g33s/phase-accepted | tr -d ' ')" 0
+check "  check says the scope is not done" "$(g33sc check)" no
+g33add I1; g33add I2; g33set 4 merged; g33set 5 merged
+check "  the plan's own rows (I1, I2 merged): phase A is done" "$(g33sc check)" yes
+g33sc snap
+check "  and snap records exactly those" "$(tr -d '\n' < $g33s/phase-accepted)" "I1 I2"
+# unstamped rows against the active-plan's mtime (created has one-second granularity, UTC)
+echo "== GH#33: an unstamped row counts only when created at or after .state/active-plan =="
+printf "$G6HEAD"'| 1 | I1 | a — **D1** | `tl-sonnet-low` | src/I1 | — |\n' > $g33f; echo "$g33f" > $g33s/active-plan
+E=1900000000; touch -d "@$E.9" $g33s/active-plan
+g33ts(){ date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+g33one(){   # g33one <created|-> [stamp]: one merged I1 row, unstamped (or stamped), then what check says
+  rm -f $g33s/board.json; g33add I1; g33set 1 merged; g33patch 1 plan_file "${2:--}"; g33patch 1 created "$1"
+  TZ=America/Los_Angeles python3 "$H/plan-scope.py" "$B" $g33 $g33f $g33s/phase-accepted check; }
+check "unstamped, created a second before the active-plan: not counted" "$(g33one "$(g33ts $((E-1)))")" no
+check "unstamped, created in the same second (mtime has a fraction): counted" "$(g33one "$(g33ts $E)")" yes
+check "unstamped, created a second after: counted" "$(g33one "$(g33ts $((E+1)))")" yes
+check "unstamped, created missing: not counted (cannot be shown to belong to this plan)" "$(g33one -)" no
+check "unstamped, created unparseable: not counted" "$(g33one "yesterday")" no
+check "stamped with another plan's name: not counted, whenever it was created" "$(g33one "$(g33ts $((E+60)))" other.md)" no
+check "stamped with this plan's name: counted, even created long before" "$(g33one 2026-01-01T00:00:00Z topic.md)" yes
+touch -d "@$E" $g33s/active-plan
+check "mtime exactly on the second, created the same second: counted" "$(g33one "$(g33ts $E)")" yes
+# archive restamps the plan's rows, so a later plan with the same file name does not inherit them
+echo "== GH#33: plan-archive.sh restamps the archived plan's rows =="
+g33mk(){ printf '# T\n\n> **Stage 7** — x\n\n## Done when\n\n- [x] it works\n' > "$1"; }
+g33reset; g33mk $g33f; echo "$g33f" > $g33s/active-plan; touch -d '100 seconds ago' $g33s/active-plan
+g33add I1; g33add I2; g33add I3; g33add I4
+g33patch 2 plan_file -; g33patch 3 plan_file -; g33patch 3 created 2026-01-01T00:00:00Z; g33patch 4 plan_file other.md
+for i in 1 2 3 4; do g33set $i merged; done
+arch=$("$CLAUDE_PLUGIN_ROOT/scripts/plan-archive.sh" $g33f --project $g33 2>&1); archrc=$?
+an=$(basename "$(printf '%s\n' "$arch" | sed -n 's/^archived: //p')")
+check "archive of the active plan: exit 0" "$archrc" 0
+check "  stamped row -> the archived file's name" "$(g33field 1 plan_file)" "$an"
+check "  unstamped row created after active-plan (it counted) -> the archived file's name" "$(g33field 2 plan_file)" "$an"
+check "  unstamped row from before the active-plan: left alone" "$(g33field 3 plan_file)" -
+check "  row stamped with another plan: left alone" "$(g33field 4 plan_file)" other.md
+check "  the board itself is still valid (check is clean)" "$(python3 "$B" check --project $g33 >/dev/null 2>&1; echo $?)" 0
+# a second plan with the same file name: nothing carries over
+g33mk $g33f; printf "$G6HEAD"'| 1 | I1 | a — **D1** | `tl-sonnet-low` | src/I1 | — |\n| 2 | I2 | b — **D1** | `tl-sonnet-low` | src/I2 | — |\n| 3 | I3 | c — **D1** | `tl-sonnet-low` | src/I3 | — |\n| 4 | I4 | d — **D1** | `tl-sonnet-low` | src/I4 | — |\n' > $g33f
+echo "$g33f" > $g33s/active-plan
+check "second plan, same file name, I1..I4 at stage 5: no Stage 6 demand" "$(g33s6)" quiet
+check "  it asks for I1 instead" "$(grep -c 'plan step I1 has no board task' "$T/g33out")" 1
+g33add I1; g33set 5 merged
+check "  its own merged I1 counts, the old rows still do not (I2..I4 missing: scope not done)" "$(python3 "$H/plan-scope.py" "$B" $g33 $g33f $g33s/phase-accepted check)" no
+# --abandon
+g33reset; g33mk $g33f; echo "$g33f" > $g33s/active-plan; g33add I1; g33set 1 merged
+arch=$("$CLAUDE_PLUGIN_ROOT/scripts/plan-archive.sh" $g33f --project $g33 --abandon 2>&1); archrc=$?
+an=$(basename "$(printf '%s\n' "$arch" | sed -n 's/^archived: //p')")
+check "archive --abandon: exit 0" "$archrc" 0
+check "  the row carries the abandoned file's name" "$(g33field 1 plan_file)" "$an"
+case "$an" in *abandoned-topic*) ok "  (which says abandoned)" ;; *) bad "  (which says abandoned: $an)" ;; esac
+# archiving a plan that is NOT the active one restamps only the rows stamped with its own name
+g33reset; g33mk $g33f; g33mk $g33/.claude/teamlead/plan/other.md; echo "$g33f" > $g33s/active-plan; touch -d '100 seconds ago' $g33s/active-plan
+g33add I1; g33add I2; g33add I3; g33patch 1 plan_file other.md; g33patch 3 plan_file -
+"$CLAUDE_PLUGIN_ROOT/scripts/plan-archive.sh" $g33/.claude/teamlead/plan/other.md --project $g33 >"$T/g33arch" 2>&1
+an=$(basename "$(sed -n 's/^archived: //p' "$T/g33arch")")
+check "archive of a non-active plan: the row stamped with its name is restamped" "$(g33field 1 plan_file)" "$an"
+check "  a row stamped with the active plan's name is untouched" "$(g33field 2 plan_file)" topic.md
+check "  an unstamped row that counted for the active plan is untouched" "$(g33field 3 plan_file)" -
+# no board / a board that cannot be restamped: archive warns and carries on
+nb=$T/g33nb; mkdir -p $nb/.claude/teamlead/plan $nb/.claude/teamlead/.state; g33mk $nb/.claude/teamlead/plan/topic.md
+echo "$nb/.claude/teamlead/plan/topic.md" > $nb/.claude/teamlead/.state/active-plan
+out=$("$CLAUDE_PLUGIN_ROOT/scripts/plan-archive.sh" $nb/.claude/teamlead/plan/topic.md --project $nb 2>&1); rc=$?
+check "archive with no board: exit 0" "$rc" 0
+check "  archived, no warning" "$(printf '%s\n' "$out" | grep -c '^archived: ')$(printf '%s\n' "$out" | grep -c 'restamp')" 10
+[ ! -e $nb/.claude/teamlead/.state/board.json ] && ok "  and no board was created" || bad "  and no board was created"
+bb=$T/g33bb; mkdir -p $bb/.claude/teamlead/plan $bb/.claude/teamlead/.state; g33mk $bb/.claude/teamlead/plan/topic.md
+echo "$bb/.claude/teamlead/plan/topic.md" > $bb/.claude/teamlead/.state/active-plan; printf '{"next_id": 3, "tasks": [' > $bb/.claude/teamlead/.state/board.json
+out=$("$CLAUDE_PLUGIN_ROOT/scripts/plan-archive.sh" $bb/.claude/teamlead/plan/topic.md --project $bb 2>&1); rc=$?
+check "archive with an unreadable board: exit 0" "$rc" 0
+check "  it warns that the restamp failed, and still archives" "$(printf '%s\n' "$out" | grep -c 'restamp.*continuing')$(printf '%s\n' "$out" | grep -c '^archived: ')" 11
+check "  the damaged board.json is not overwritten" "$(cat $bb/.claude/teamlead/.state/board.json)" '{"next_id": 3, "tasks": ['
+# the subcommand has the usual write guards
+check "restamp is refused for a worker (CLAUDE_AGENT_ID set)" "$(CLAUDE_AGENT_ID=x python3 "$B" restamp --project $g33 --file $g33f --to x.md >/dev/null 2>&1; echo $?)" 1
+check "restamp with a blank --project is refused" "$(python3 "$B" restamp --project --file $g33f --to x.md >/dev/null 2>&1; echo $?)" 1
+# stamping on add / update, CLI and MCP; the caller cannot set it
+echo "== GH#33: add and update stamp the row; the caller cannot =="
+g33m=$T/g33m; mkdir -p $g33m/.claude/teamlead/.state
+g33mc(){ printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" | CLAUDE_PROJECT_DIR=$g33m python3 "$B" --mcp; }
+g33mf(){ python3 -c "import json;print(json.load(open('$g33m/.claude/teamlead/.state/board.json'))['tasks'][$1-1].get('$2','-'))"; }
+echo "$g33m/.claude/teamlead/plan/real-plan.md" > $g33m/.claude/teamlead/.state/active-plan
+g33mc board_add '{"tasks":[{"task":"m1","agent":"tl-sonnet-low","owns":["m/a"],"plan":"I1"},{"task":"m2","agent":"tl-sonnet-low","owns":["m/b"],"plan":"I2","plan_file":"evil.md"},{"task":"m3","agent":"tl-sonnet-low","owns":["m/c"]}]}' >/dev/null
+check "MCP board_add with plan: stamps the active plan's file name" "$(g33mf 1 plan_file)" real-plan.md
+check "  a caller-supplied plan_file is ignored" "$(g33mf 2 plan_file)" real-plan.md
+check "  a row with no plan: is not stamped" "$(g33mf 3 plan_file)" -
+g33mc board_update '{"id":3,"plan":"I3"}' >/dev/null
+check "MCP board_update that sets plan: stamps it" "$(g33mf 3 plan_file)" real-plan.md
+g33mc board_update '{"id":1,"plan_file":"evil.md","notes":"n"}' >/dev/null
+check "  plan_file is not an updatable field" "$(g33mf 1 plan_file)" real-plan.md
+rm -f $g33m/.claude/teamlead/.state/active-plan
+g33mc board_add '{"tasks":[{"task":"m4","agent":"tl-sonnet-low","owns":["m/d"],"plan":"I4"}]}' >/dev/null
+check "no active plan: no stamp" "$(g33mf 4 plan_file)" -
+python3 "$B" add --project $g33m --task c5 --agent tl-sonnet-low --owns m/e --plan I5 >/dev/null
+check "CLI add with no active plan: no stamp" "$(g33mf 5 plan_file)" -
+echo "$g33m/.claude/teamlead/plan/real-plan.md" > $g33m/.claude/teamlead/.state/active-plan
+python3 "$B" add --project $g33m --task c6 --agent tl-sonnet-low --owns m/f --plan I6 --plan-file evil.md >/dev/null
+check "CLI add stamps too, and ignores --plan-file" "$(g33mf 6 plan_file)" real-plan.md
+python3 "$B" update --project $g33m --id 5 --plan I5 >/dev/null
+check "CLI update that sets plan: stamps it" "$(g33mf 5 plan_file)" real-plan.md
+python3 "$B" update --project $g33m --id 5 --plan "" >/dev/null
+check "  and clearing plan: drops the stamp" "$(g33mf 5 plan_file)" -
+grep -q 'plan_rows' "$ENFDOC" && grep -q 'restamp' "$ENFDOC" && ok "enforcement.md documents the plan stamp and restamp" || bad "enforcement.md documents the GH#33 mechanisms"
+grep -q 'do not rewrite or `touch` it' "$PS2" && ok "plan skill: do not rewrite active-plan mid-plan" || bad "plan skill: do not rewrite active-plan mid-plan"
+# --- GH#33 end
+
+
 echo "== test.sh never writes a real project's board, wherever TMPDIR points (2026-11-09 incident) =="
 # A worker ran ./test.sh with TMPDIR inside its worktree; the fixtures then lived
 # under the real project and hooks/board.py resolved them up to its real board.
