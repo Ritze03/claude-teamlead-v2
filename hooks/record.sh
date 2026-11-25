@@ -359,8 +359,6 @@ Or say \"here\" to continue in this session." \
     [ -n "$to" ] || exit 0
     # Only count it if that id is one of ours, i.e. it appears in our own ledger.
     grep -q "id=$to" "$TL_EVENTS" 2>/dev/null || exit 0
-    # GH#32: waking the worker of a returned heavy row starts that row again.
-    if tl_heavy_deny --worker "$to"; then exit 0; fi
     sm=$(tl_json .tool_input.summary | tr '\n' ' ' | cut -c1-100)
     # D1: tag with the hook's session_id where present, appended last so
     # board.py's `id=`/`agent=` field parsing is unaffected.

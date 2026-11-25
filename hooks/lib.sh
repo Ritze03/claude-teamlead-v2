@@ -172,11 +172,22 @@ tl_track_claim() {
 # file. state.sh prints it to the lead (every SessionStart), SubagentStart hands it to workers.
 TL_CONSTRAINTS_MAX=4000
 tl_constraints_text() {
-  local f="$1/constraints.md" n
+  local f="$1/constraints.md"
   [ -f "$f" ] && grep -q '[^[:space:]]' "$f" 2>/dev/null || return 0
-  n=$(wc -c < "$f" 2>/dev/null) || return 0
-  head -c "$TL_CONSTRAINTS_MAX" "$f" 2>/dev/null
-  [ "${n:-0}" -gt "$TL_CONSTRAINTS_MAX" ] && printf '\n[constraints.md truncated: the file is %s bytes and only the first %s are shown; shorten it]\n' "$n" "$TL_CONSTRAINTS_MAX"
+  # The cut backs off to a character boundary, so a multibyte character is never split.
+  python3 - "$f" "$TL_CONSTRAINTS_MAX" <<'PY' 2>/dev/null || true
+import sys
+b = open(sys.argv[1], "rb").read()
+m = int(sys.argv[2])
+if len(b) <= m:
+    sys.stdout.buffer.write(b)
+else:
+    c = m
+    while c > 0 and (b[c] & 0xC0) == 0x80:
+        c -= 1
+    sys.stdout.buffer.write(b[:c])
+    sys.stdout.write("\n[constraints.md truncated: the file is %d bytes and only the first %d are shown; shorten it]\n" % (len(b), c))
+PY
   return 0
 }
 

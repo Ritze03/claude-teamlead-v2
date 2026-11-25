@@ -12,15 +12,16 @@ Two front ends over the same core:
 Commands: add, update, remove, list, status, check, render, clean, drop,
           forget, hold, release, held, held-noted, ledger, orphans, refused, heavy-check,
           worker-start, worker-stop.
-  Read-only: list, status, check, held, ledger, refused.  Everything else writes and goes
+  Read-only: list, status, held, ledger, orphans, refused.  Everything else writes and goes
   through _cli_write_project: refused for a worker (cwd in an agent worktree of
-  the project whose board it is) and for a blank/valueless --project.
+  the project whose board it is) and for a blank/valueless --project.  `check` is the
+  exception: it changes no board, only the gate's shown-once notes under .state/.
 
 Validation happens at WRITE time, so a bad board cannot exist rather than being
 detected afterwards.
 """
 from __future__ import annotations
-import json, os, re, sys, datetime, pathlib, shutil, subprocess, fcntl, contextlib, hashlib
+import json, os, re, sys, datetime, pathlib, shutil, subprocess, fcntl, contextlib, hashlib, shlex
 
 STATES = ("queued", "running", "returned", "merged", "blocked")
 
@@ -696,16 +697,51 @@ def _heavy_running(db, exclude_id=None):
                  and t["id"] != exclude_id), None)
 
 
-def _heavy_refusal(other, why="is already running") -> str:
+_CTX = {"project": None}      # the project of the mutate() in progress, for messages raised inside an op
+
+
+def _forget_cmd(worker, project=None) -> str:
+    """The exact, shell-quoted `forget` command that requeues a dead worker's row."""
+    proj = str(root(project or _CTX["project"]).parent.parent)
+    return (f"python3 {shlex.quote(os.path.abspath(__file__))} forget {shlex.quote(worker)} "
+            f"--project {shlex.quote(proj)}")
+
+
+def _heavy_refusal(other, why="is already running", project=None) -> str:
     """The message for a refused heavy start. It names the other row and says how to free it,
     because a dead worker's `running` row would otherwise block every heavy row for good."""
     w = other.get("worker")
-    script = os.path.abspath(__file__)
     free = (f"If its worker is dead, resume it with SendMessage to {w}, or requeue the row with: "
-            f'python3 {script} forget {w} --project "$PWD"'
+            f"{_forget_cmd(w, project)}"
             if w else "It has no worker recorded: board_update it to returned or queued")
     return (f"refused — heavy row {other['id']} ({other['task'][:60]}) {why}; only one heavy row "
-            f"may run at a time. Wait for it to return. {free}.")
+            f"may run at a time. Wait for it to return. {free}")
+
+
+def check_heavy(db: dict, project=None, once: bool = False) -> list[str]:
+    """Two `running` heavy rows (a resume or a dispatch that could not be refused). `check` is the
+    Stop gate's: with `once`, a pair already reported is not reported again (the lead may not be able
+    to act right away); .state/heavy-running-shown holds the live pairs, so a pair that goes away and
+    comes back, or a new pair, reports again. Same approach as merged-worktree-shown (#31)."""
+    run = [t for t in db["tasks"] if t.get("heavy") and t["state"] == "running"]
+    sf = root(project) / ".state" / "heavy-running-shown"
+    shown = set(sf.read_text().split()) if once and sf.exists() else set()
+    seen, out = [], []
+    for i, a in enumerate(run):
+        for b in run[i + 1:]:
+            key = f"{a['id']}|{b['id']}"
+            seen.append(key)
+            if key in shown:
+                continue
+            ways = "; ".join(f"row {t['id']}: " + (f"if its worker is dead, resume it with SendMessage to "
+                             f"{t['worker']} or requeue it with {_forget_cmd(t['worker'], project)}"
+                             if t.get("worker") else "board_update it to returned or queued")
+                             for t in (a, b))
+            out.append(f"heavy rows {a['id']} and {b['id']} are both running: only one heavy row should "
+                       f"run at a time. Let one return before the other goes on. {ways}")
+    if once and (seen or sf.exists()):
+        _atomic_write(sf, "\n".join(seen) + "\n" if seen else "")
+    return out
 
 
 def _update(db, id, enforce_heavy, **kw):
@@ -935,6 +971,7 @@ def mutate(fn, project=None, **kw):
     If fn returns None (no matching row — the find-then-mutate ops), nothing
     is saved or validated: the board did not change."""
     with _board_lock(project):
+        _CTX["project"] = project
         db = load(project)
         res = fn(db, **kw)
         if res is None:
@@ -1014,7 +1051,8 @@ def worker_start(agent_id, project=None, board=None, branch=None):
     else:
         row = mutate(op_worker_resume, project=project, agent_id=agent_id)
     if row is not None:
-        _heavy_pending(project, drop=row["id"])
+        with _board_lock(project):            # mutate released its lock above: not nested
+            _heavy_pending(project, drop=row["id"])
         # GH#32: the agent is already running, so a second heavy row cannot be refused here
         # (record.sh's PreToolUse check does that). Say so visibly instead; record.sh passes
         # a stderr line on exit 0 to the lead's next prompt.
@@ -1051,10 +1089,9 @@ def _heavy_pending(project, drop=None, add=None, others_of=None) -> list[int]:
     return [i for _, i in keep if i != others_of]
 
 
-def heavy_check(project, board=None, worker=None, claim=False):
-    """GH#32, for record.sh's PreToolUse hooks: None when the dispatch of heavy row `board`
-    (or the SendMessage resume of the returned heavy row `worker` holds) may go ahead, else the
-    refusal text. Another heavy row that is `running`, or was allowed a moment ago and is still
+def heavy_check(project, board=None, claim=False):
+    """GH#32, for record.sh's PreToolUse(Agent) hook: None when the dispatch of heavy row `board`
+    may go ahead, else the refusal text. Another heavy row that is `running`, or was allowed a moment ago and is still
     `queued` (two dispatches in one message), refuses. claim=True records this one as pending
     until worker_start sees it running. No board, no such row, a row that is not heavy: None."""
     j, _ = _paths(project)
@@ -1062,20 +1099,20 @@ def heavy_check(project, board=None, worker=None, claim=False):
         return None
     with _board_lock(project):
         db = load(project)
-        row = next((t for t in db["tasks"] if (t["id"] == board if board is not None else
-                    t.get("worker") == worker and t["state"] == "returned")), None)
+        row = next((t for t in db["tasks"] if t["id"] == board), None)
         if row is None or not row.get("heavy"):
             return None
         other = _heavy_running(db, row["id"])
         if other:
-            return _heavy_refusal(other)
+            return _heavy_refusal(other, project=project)
         by_id = {t["id"]: t for t in db["tasks"]}
         for i in _heavy_pending(project, others_of=row["id"]):
             if by_id.get(i, {}).get("state") == "queued":
                 o = by_id[i]
                 return (f"refused — heavy row {o['id']} ({o['task'][:60]}) was dispatched a moment ago "
                         f"and is not running yet; only one heavy row may run at a time. Dispatch this "
-                        f"one after that worker has returned.")
+                        f"one after that worker has returned. If that dispatch never launched, its "
+                        f"claim expires after 2 minutes: retry then.")
         if claim:
             _heavy_pending(project, add=row["id"])
     return None
@@ -1685,7 +1722,7 @@ def main(argv):
             print(o["row"], o["agent"], o["started"], "aged-out" if o["aged_out"] else "-")
     elif cmd == "heavy-check":                  # record.sh PreToolUse: exit 3 + the refusal on stdout
         proj = _cli_write_project(proj, hook_ok=True)    # --claim writes .state/heavy-pending
-        msg = heavy_check(proj, board=kw.get("board"), worker=kw.get("worker"), claim="claim" in kw)
+        msg = heavy_check(proj, board=kw.get("board"), claim="claim" in kw)
         if msg:
             print(msg)
             return 3
@@ -1707,7 +1744,7 @@ def main(argv):
             save(db, proj); print("rendered")
     elif cmd == "check":                        # drift + validity, for the Stop gate
         db = load(proj)
-        probs = validate(db) + check_git(db, proj, once=True) + check_plan(db, proj)
+        probs = validate(db) + check_git(db, proj, once=True) + check_plan(db, proj) + check_heavy(db, proj, once=True)
         _, m = _paths(proj)
         if not m.exists():
             if db["tasks"]:

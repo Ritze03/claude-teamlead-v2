@@ -57,7 +57,7 @@ case "$src" in
           | while read -r orow oagent ostart oage; do
               [ -n "$oagent" ] || continue
               oold=""; [ "$oage" = aged-out ] && oold=", over four hours ago"
-              echo "[teamlead] Row $orow is still running on the board, but its worker $oagent (started $ostart$oold, no stop since) did not survive the restart or cannot be confirmed alive. Nothing was changed: its worktree may hold uncommitted work. Either wake it with SendMessage to $oagent, or requeue the row: python3 $BOARD forget $oagent --project \"$TL_PROJECT\""
+              echo "[teamlead] Row $orow is still running on the board, but its worker $oagent (started $ostart$oold, no stop since) did not survive the restart or cannot be confirmed alive. Nothing was changed: its worktree may hold uncommitted work. Either wake it with SendMessage to $oagent, or requeue the row: python3 $(printf '%q' "$BOARD") forget $(printf '%q' "$oagent") --project $(printf '%q' "$TL_PROJECT")"
             done
       fi
     fi
