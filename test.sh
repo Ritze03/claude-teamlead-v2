@@ -5570,10 +5570,93 @@ check "CLI add with no active plan: no stamp" "$(g33mf 5 plan_file)" -
 echo "$g33m/.claude/teamlead/plan/real-plan.md" > $g33m/.claude/teamlead/.state/active-plan
 python3 "$B" add --project $g33m --task c6 --agent tl-sonnet-low --owns m/f --plan I6 --plan-file evil.md >/dev/null
 check "CLI add stamps too, and ignores --plan-file" "$(g33mf 6 plan_file)" real-plan.md
-python3 "$B" update --project $g33m --id 5 --plan I5 >/dev/null
-check "CLI update that sets plan: stamps it" "$(g33mf 5 plan_file)" real-plan.md
+python3 "$B" update --project $g33m --id 5 --plan I55 >/dev/null
+check "CLI update that changes plan: stamps it" "$(g33mf 5 plan_file)" real-plan.md
 python3 "$B" update --project $g33m --id 5 --plan "" >/dev/null
 check "  and clearing plan: drops the stamp" "$(g33mf 5 plan_file)" -
+# QC follow-up: resending the same plan ref must not re-stamp (it would pull an archived plan's row into this plan)
+g33mpatch(){ python3 - "$g33m/.claude/teamlead/.state/board.json" "$1" "$2" "$3" <<'PY'
+import json, sys
+p, i, k, v = sys.argv[1:5]; d = json.load(open(p))
+for t in d["tasks"]:
+    if t["id"] == int(i):
+        t.pop(k, None) if v == "-" else t.__setitem__(k, v)
+json.dump(d, open(p, "w"), indent=2)
+PY
+}
+python3 "$B" add --project $g33m --task r7 --agent tl-sonnet-low --owns m/g --plan I7 >/dev/null     # 7: stamped real-plan.md
+python3 "$B" add --project $g33m --task r8 --agent tl-sonnet-low --owns m/h --plan I8 >/dev/null     # 8
+python3 "$B" add --project $g33m --task r9 --agent tl-sonnet-low --owns m/i --plan I9 >/dev/null     # 9
+g33mpatch 7 plan_file 2026-01-01-old-plan.md; g33mpatch 8 plan_file -; g33mpatch 9 plan_file 2026-01-01-old-plan.md
+python3 "$B" update --project $g33m --id 7 --plan I7 --notes again >/dev/null
+check "CLI update resending the same plan: an archived stamp stays" "$(g33mf 7 plan_file)" 2026-01-01-old-plan.md
+python3 "$B" update --project $g33m --id 8 --plan I8 >/dev/null
+check "  an old unstamped row stays unstamped (not stolen)" "$(g33mf 8 plan_file)" -
+g33mc board_update '{"id":7,"plan":"I7","state":"running","worker":"w"}' >/dev/null
+check "MCP board_update resending the same plan: an archived stamp stays" "$(g33mf 7 plan_file)" 2026-01-01-old-plan.md
+g33mc board_update '{"id":8,"plan":"I8","notes":"n"}' >/dev/null
+check "  an old unstamped row stays unstamped" "$(g33mf 8 plan_file)" -
+g33mc board_update '{"id":9,"plan":"I10"}' >/dev/null
+check "MCP board_update that CHANGES the plan ref re-stamps with the active plan" "$(g33mf 9 plan_file)" real-plan.md
+python3 "$B" update --project $g33m --id 8 --state running --worker w8 >/dev/null
+check "an update that sends no plan leaves the stamp alone" "$(g33mf 8 plan_file)" -
+# plan-archive.sh: the active plan is decided before the move (a symlink pointer), and only the active plan's
+# live state is cleared
+echo "== GH#33: plan-archive.sh and the live plan's state =="
+g33reset; mkdir -p $g33/.claude/teamlead/plan/real; g33mk $g33/.claude/teamlead/plan/real/target.md
+ln -sf real/target.md $g33/.claude/teamlead/plan/live.md
+echo "$g33/.claude/teamlead/plan/live.md" > $g33s/active-plan; touch -d '100 seconds ago' $g33s/active-plan
+g33add I1; g33add I2; g33patch 2 plan_file -; g33set 1 merged; g33set 2 merged
+arch=$("$CLAUDE_PLUGIN_ROOT/scripts/plan-archive.sh" $g33/.claude/teamlead/plan/live.md --project $g33 2>&1); archrc=$?
+an=$(basename "$(printf '%s\n' "$arch" | sed -n 's/^archived: //p')")
+check "active-plan holds a symlink, archived through that path: exit 0" "$archrc" 0
+check "  the stamped row is restamped" "$(g33field 1 plan_file)" "$an"
+check "  the unstamped row that counted is restamped" "$(g33field 2 plan_file)" "$an"
+[ ! -e $g33s/active-plan ] && ok "  and the active plan's pointer is cleared" || bad "  and the active plan's pointer is cleared"
+rm -f $g33/.claude/teamlead/plan/live.md
+# archiving a plan that is NOT the active one leaves the live plan's state alone
+g33reset; g33mk $g33f; g33mk $g33/.claude/teamlead/plan/other.md; echo "$g33f" > $g33s/active-plan
+mkdir -p $g33s/snap; : > $g33s/snap/other.md; : > $g33s/snap/topic.md
+for f in plan-watch plan-touched plan-offer-pending; do : > $g33s/$f; done; echo "I1" > $g33s/phase-accepted
+sleep 300 & g33wp=$!; echo $g33wp > $g33s/plan-watch.pid
+"$CLAUDE_PLUGIN_ROOT/scripts/plan-archive.sh" $g33/.claude/teamlead/plan/other.md --project $g33 >"$T/g33arch" 2>&1
+check "archive of a non-active plan: exit 0, archived" "$(grep -c '^archived: ' "$T/g33arch")" 1
+check "  active-plan still points at the live plan" "$(cat $g33s/active-plan)" "$g33f"
+check "  watcher mark, touched mark, offer mark and phase-accepted all stay" "$(for f in plan-watch plan-touched plan-offer-pending phase-accepted plan-watch.pid; do [ -e $g33s/$f ] && printf y || printf n; done)" yyyyy
+kill -0 $g33wp 2>/dev/null && ok "  the live plan's watcher is still running" || bad "  the live plan's watcher is still running"
+[ ! -e $g33s/snap/other.md ] && [ -e $g33s/snap/topic.md ] && ok "  only the archived plan's own snapshot is removed" || bad "  only the archived plan's own snapshot is removed"
+# the active plan: today's cleanup, watcher included
+g33mk $g33f
+"$CLAUDE_PLUGIN_ROOT/scripts/plan-archive.sh" $g33f --project $g33 >"$T/g33arch" 2>&1
+check "archive of the active plan clears the pointer, marks and phase-accepted" "$(for f in active-plan plan-watch plan-touched plan-offer-pending phase-accepted plan-watch.pid; do [ -e $g33s/$f ] && printf y || printf n; done)" nnnnnn
+sleep 0.3; kill -0 $g33wp 2>/dev/null && { bad "  and stops its watcher"; kill $g33wp; } || ok "  and stops its watcher"
+# a dangling or missing pointer: nothing live to protect, today's cleanup
+g33mk $g33f; g33mk $g33/.claude/teamlead/plan/other.md; echo "$g33/.claude/teamlead/plan/gone.md" > $g33s/active-plan
+: > $g33s/plan-offer-pending; echo I1 > $g33s/phase-accepted
+"$CLAUDE_PLUGIN_ROOT/scripts/plan-archive.sh" $g33/.claude/teamlead/plan/other.md --project $g33 >"$T/g33arch" 2>&1
+check "dangling pointer: archive clears pointer, marks and phase-accepted as before" "$(for f in active-plan plan-offer-pending phase-accepted; do [ -e $g33s/$f ] && printf y || printf n; done)" nnn
+g33mk $g33/.claude/teamlead/plan/other.md; : > $g33s/plan-offer-pending
+"$CLAUDE_PLUGIN_ROOT/scripts/plan-archive.sh" $g33/.claude/teamlead/plan/other.md --project $g33 >"$T/g33arch" 2>&1
+check "missing pointer: the offer mark is cleared as before" "$([ -e $g33s/plan-offer-pending ] && echo y || echo n)" n
+# a non-active archive keeps row scoping for the live plan: its unstamped counted row still counts
+g33reset; g33mk $g33f; g33mk $g33/.claude/teamlead/plan/other.md; echo "$g33f" > $g33s/active-plan; touch -d '100 seconds ago' $g33s/active-plan
+g33plan1(){ printf "$G6HEAD"'| 1 | I1 | a — **D1** | `tl-sonnet-low` | src/I1 | — |\n' > $g33f; }
+g33plan1; g33add I1; g33patch 1 plan_file -; g33set 1 merged
+"$CLAUDE_PLUGIN_ROOT/scripts/plan-archive.sh" $g33/.claude/teamlead/plan/other.md --project $g33 >"$T/g33arch" 2>&1
+check "after archiving another plan, the live plan's unstamped row still counts" "$(python3 "$H/plan-scope.py" "$B" $g33 $g33f $g33s/phase-accepted check)" yes
+# from a linked git worktree as cwd (a lead's own --worktree, not a worker's agent-* one)
+echo "== GH#33: plan-archive.sh run from a linked worktree =="
+lw=$T/g33lw; mkdir -p $lw; git -C $lw init -q; git -C $lw config user.email t@t.t; git -C $lw config user.name t
+echo a > $lw/a.txt; git -C $lw add -A >/dev/null; git -C $lw commit -qm init >/dev/null
+git -C $lw worktree add -q $T/g33lw-wt -b lwb 2>/dev/null
+lws=$lw/.claude/teamlead/.state; mkdir -p $lw/.claude/teamlead/plan $lws; g33mk $lw/.claude/teamlead/plan/topic.md
+echo "$lw/.claude/teamlead/plan/topic.md" > $lws/active-plan
+python3 "$B" add --project $lw --task w --agent tl-sonnet-low --owns w/a --plan I1 >/dev/null
+out=$(cd $T/g33lw-wt && "$CLAUDE_PLUGIN_ROOT/scripts/plan-archive.sh" $lw/.claude/teamlead/plan/topic.md 2>&1); rc=$?
+an=$(basename "$(printf '%s\n' "$out" | sed -n 's/^archived: //p')")
+check "run from a linked worktree (default --project = its cwd): exit 0, archived in the main checkout" "$rc$([ -f $lw/.claude/teamlead/plan/done/$an ] && echo y)" 0y
+check "  the main checkout's row is restamped" "$(python3 -c "import json;print(json.load(open('$lws/board.json'))['tasks'][0].get('plan_file'))")" "$an"
+check "  nothing was written under the worktree" "$(ls -A $T/g33lw-wt/.claude 2>/dev/null | wc -l | tr -d ' ')" 0
 grep -q 'plan_rows' "$ENFDOC" && grep -q 'restamp' "$ENFDOC" && ok "enforcement.md documents the plan stamp and restamp" || bad "enforcement.md documents the GH#33 mechanisms"
 grep -q 'do not rewrite or `touch` it' "$PS2" && ok "plan skill: do not rewrite active-plan mid-plan" || bad "plan skill: do not rewrite active-plan mid-plan"
 # --- GH#33 end

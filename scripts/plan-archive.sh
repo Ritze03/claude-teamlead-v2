@@ -65,24 +65,38 @@ base=$(basename "$plan" .md)
 out="$dest/$(date +%Y-%m-%d)-$base.md"
 n=1; while [ -e "$out" ]; do n=$((n+1)); out="$dest/$(date +%Y-%m-%d)-$base-$n.md"; done
 
+# Is this the ACTIVE plan? Decided here, before the file moves (a pointer that holds a symlink
+# no longer resolves to the plan afterwards). The shared live state below (pointer, watcher,
+# marks, phase-accepted) belongs to the active plan: archiving some other plan leaves it alone,
+# unless there is no valid pointer at all (missing, empty or dangling), where today's cleanup stands.
+planabs=$(realpath "$plan" 2>/dev/null || printf '%s' "$plan")
+apv=$(cat "$state/active-plan" 2>/dev/null)
+is_active=no; own_state=""
+if [ -n "$apv" ] && [ -e "$apv" ]; then
+  [ "$(realpath "$apv" 2>/dev/null)" = "$planabs" ] && is_active=yes
+else
+  own_state=1                       # no valid pointer: nothing live to protect
+fi
+[ "$is_active" = yes ] && own_state=1
+
 # Stop the watcher before moving the file out from under it.
 pidf="$state/plan-watch.pid"
-if [ -f "$pidf" ]; then
+if [ -n "$own_state" ] && [ -f "$pidf" ]; then
   wp=$(cat "$pidf" 2>/dev/null); [ -n "$wp" ] && kill "$wp" 2>/dev/null
   rm -f "$pidf"
 fi
 
-planabs=$(realpath "$plan" 2>/dev/null || printf '%s' "$plan")
 mv "$plan" "$out"
 # GH#33: the plan's board rows take the archived file's name, so a later plan with the same file
 # name does not inherit them (its step ids start at I1 again). Must run before active-plan is
 # removed below: the rows that counted for the active plan are told apart by it. No board, or a
 # restamp that fails: warn and carry on, archiving never depends on it.
 if [ -f "$state/board.json" ]; then
-  python3 "$(dirname "$0")/board.py" restamp --project "$proj" --file "$planabs" --to "$(basename "$out")" >/dev/null 2>&1 \
+  python3 "$(dirname "$0")/board.py" restamp --project "$proj" --file "$planabs" --active "$is_active" --to "$(basename "$out")" >/dev/null 2>&1 \
     || echo "plan-archive: board.py restamp failed — the plan's board rows keep the old plan name (continuing with archive)" >&2
 fi
-rm -f "$state/active-plan" "$state/plan-watch" "$state/plan-touched" "$state/plan-offer-pending" "$state/phase-accepted" \
-      "$state/snap/$(basename "$plan")" 2>/dev/null
+[ -n "$own_state" ] && rm -f "$state/active-plan" "$state/plan-watch" "$state/plan-touched" \
+      "$state/plan-offer-pending" "$state/phase-accepted" 2>/dev/null
+rm -f "$state/snap/$(basename "$plan")" 2>/dev/null
 
 printf 'archived: %s\n' "$out"

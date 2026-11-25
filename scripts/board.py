@@ -414,16 +414,20 @@ def _stamp(t: dict, project=None) -> None:
         t.pop("plan_file", None)
 
 
-def restamp(plan_path, new_name: str, project=None) -> int:
+def restamp(plan_path, new_name: str, project=None, active=None) -> int:
     """plan-archive.sh: the archived plan's rows take the archived file's name, so a later plan
     with the same file name does not inherit them. When the plan is the active one the rows are
     those plan_rows counts (unstamped ones included, evaluated before the pointer is removed);
     otherwise only rows stamped with its own file name. Strict load: a board that does not parse
-    is never overwritten. Returns the number of rows changed."""
+    is never overwritten. `active` says whether the plan is the active one: plan-archive.sh decides it
+    before moving the file (a symlinked pointer no longer resolves afterwards); None decides here.
+    Returns the number of rows changed."""
     with _board_lock(project):
         db = load(project, strict=True)
         ap = _active_plan(project)
-        if ap and os.path.realpath(ap[0]) == os.path.realpath(plan_path):
+        if active is None:
+            active = bool(ap) and os.path.realpath(ap[0]) == os.path.realpath(plan_path)
+        if active and ap:
             rows = plan_rows(db, project, ap)
         else:
             own = pathlib.Path(plan_path).name
@@ -833,11 +837,14 @@ def _update(db, id, enforce_heavy, **kw):
     for t in db["tasks"]:
         if t["id"] == int(id):
             was = (t["state"] == "running", bool(t.get("heavy")))
+            old_plan = t.get("plan") or ""
             for k in ("task", "agent", "state", "branch", "plan", "notes", "worker"):
                 if kw.get(k) is not None:
                     t[k] = kw[k]
-            if kw.get("plan") is not None:
-                _stamp(t, _CTX["project"])          # GH#33: setting plan re-stamps the row
+            if kw.get("plan") is not None and kw["plan"] != old_plan:
+                # GH#33: a CHANGED plan ref re-stamps the row. Resending the same value leaves the
+                # stamp (or its absence) alone, or it could pull an archived plan's row into this one.
+                _stamp(t, _CTX["project"])
             if kw.get("owns") is not None:
                 t["owns"] = _norm_owns(kw["owns"])
             if kw.get("blocked_by") is not None:
@@ -1817,10 +1824,11 @@ def main(argv):
     elif cmd == "restamp":                      # plan-archive.sh (GH#33): the archived plan's rows take its new name
         proj = _cli_write_project(proj)
         if not kw.get("file") or not kw.get("to"):
-            print("usage: board.py restamp --file <plan file> --to <archived file name> --project DIR",
+            print("usage: board.py restamp --file <plan file> --to <archived file name> [--active yes|no] --project DIR",
                   file=sys.stderr)
             return 1
-        print(f"restamped {restamp(kw['file'], kw['to'], proj)} row(s)")
+        act = {"yes": True, "no": False}.get(kw.get("active"))      # absent: decided from active-plan
+        print(f"restamped {restamp(kw['file'], kw['to'], proj, act)} row(s)")
     elif cmd == "forget":
         proj = _cli_write_project(proj, hook_ok=True)    # restore.sh's session-start sweep
         print(json.dumps(forget(pos or ["all"], proj,
