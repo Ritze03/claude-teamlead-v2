@@ -14,7 +14,7 @@ An unattended run no longer starts two heavy workers at once, standing rules sur
 - Resume notice (#32): on `resume`, `restore.sh` prints one line per `running` row whose worker started in this same session id and has no later return or cancel (a `pause` is not a stop; a worker aged out to `abandoned` is included): row, agent id, start time, `SendMessage` to wake it or the exact `forget` command to requeue. Notice only, nothing is requeued, since a worktree may hold uncommitted work. The wording says the worker did not survive the restart or cannot be confirmed alive (no liveness probe). Not printed on compact, clear or startup. New read-only `board.py orphans --session S [--before TS]`.
 - Worker agents: after a resume, check whether a copy of a long job is already running before restarting it (#32).
 - Teamlead skill: right-sizing sends training, builds and GPU work one at a time as `heavy` rows; the unattended-run reminder says to mark heavy rows and check `constraints.md` (#32).
-- test: 1930 checks.
+- test: 1953 checks.
 
 ## 2.12.1 — 2026-11-21
 
