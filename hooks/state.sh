@@ -4,6 +4,7 @@
 #   state.sh <project-dir>
 set -uo pipefail
 proj="${1:?}"; d="$proj/.claude/teamlead"
+source "$(dirname "$0")/lib.sh"
 
 if git -C "$proj" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo "git: yes — every worker that writes gets isolation: worktree"
@@ -51,6 +52,10 @@ if [ -f "$d/settings.md" ]; then
 else
   echo "settings: MISSING — run Project setup now, before greeting or acting on anything"
 fi
+
+# GH#32: the user's standing rules for the whole run, kept in a file so a compaction cannot lose them.
+cn=$(tl_constraints_text "$d")
+[ -n "$cn" ] && printf 'Standing constraints (the user'"'"'s rules for this whole run, from .claude/teamlead/constraints.md; every worker gets them automatically, so briefs need not repeat them):\n%s\n' "$cn"
 
 if [ -f "$d/board.md" ]; then
   open=$(grep -E '^\| +\|' "$d/board.md" 2>/dev/null) || open=""

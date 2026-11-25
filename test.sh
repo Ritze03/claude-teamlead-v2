@@ -5119,6 +5119,248 @@ grep -q "Unconfirmed readings are handled like open questions" "$PS2" && ok "ski
 sed 's/(confirmed)/(unconfirmed)/' "$CLAUDE_PLUGIN_ROOT/docs/example-plan.md" > $gff
 check "the Stop gate at stage 4 surfaces an unconfirmed reading (through plan-lint)" "$(gfev $gftx_yes >/dev/null; grep -c 'unconfirmed lead reading' $T/gfout)" 1
 
+# --- GH#32 begin (self-contained: .tl-scratch/ extracts this block to run it against the old tree)
+echo "== GH#32: heavy rows — at most one running (board.py) =="
+hv=$T/hv; mkdir -p $hv
+hvb(){ python3 "$B" "$@" --project $hv >"$T/hvout" 2>&1; echo $?; }
+hvf(){ python3 -c "import json;d=json.load(open('$hv/.claude/teamlead/.state/board.json'));print([t for t in d['tasks'] if t['id']==$1][0].get('$2'))"; }
+check "board_add --heavy (CLI): exit 0" "$(hvb add --task "train A" --agent tl-sonnet-high --owns hv/a --heavy)" 0   # 1
+hvb add --task "train B" --agent tl-sonnet-high --owns hv/b --heavy true >/dev/null                                # 2
+hvb add --task "plain C" --agent tl-sonnet-low --owns hv/c >/dev/null                                              # 3
+hvb add --task "plain D" --agent tl-sonnet-low --owns hv/d >/dev/null                                              # 4
+check "  row 1 stores heavy" "$(hvf 1 heavy)" True
+check "  a row added without the flag has none (means false)" "$(hvf 3 heavy)" None
+grep -qE '^\| +\| 1 \| train A \[heavy\] \|' $hv/.claude/teamlead/board.md && ok "  board.md marks it compactly: '[heavy]' after the task" || bad "  board.md marks it compactly"
+grep -qE '^\| +\| 3 \| plain C \|' $hv/.claude/teamlead/board.md && ok "  and leaves other rows alone" || bad "  and leaves other rows alone"
+check "  render round trip: render, then check, is clean" "$(hvb render >/dev/null; hvb check)" 0
+check "  state.sh lists open rows with the marker" "$("$H/state.sh" $hv 2>&1 | grep -c 'train A \[heavy\]')" 1
+check "first heavy row to running: exit 0" "$(hvb update --id 1 --state running --agent tl-sonnet-high --worker hw1)" 0
+check "second heavy row to running: refused (exit 1)" "$(hvb update --id 2 --state running --agent tl-sonnet-high --worker hw2)" 1
+grep -q 'heavy row 1' "$T/hvout" && ok "  the refusal names the other row" || bad "  the refusal names the other row"
+grep -qE 'forget hw1' "$T/hvout" && grep -q 'SendMessage to hw1' "$T/hvout" && ok "  and says how to free a dead one (resume, or forget <agent id>)" || bad "  and says how to free a dead one"
+check "  row 2 stayed queued" "$(hvf 2 state)" queued
+check "non-heavy rows are unaffected while a heavy one runs" "$(hvb update --id 3 --state running --agent tl-sonnet-low)" 0
+check "  (a second non-heavy one too)" "$(hvb update --id 4 --state running --agent tl-sonnet-low)" 0
+check "updating the running heavy row itself (notes) is not refused" "$(hvb update --id 1 --notes "epoch 3")" 0
+check "setting heavy on a RUNNING row while another heavy runs: refused" "$(hvb update --id 3 --heavy true)" 1
+grep -q 'heavy row 1' "$T/hvout" && ok "  names row 1" || bad "  names row 1"
+check "  row 3 did not become heavy" "$(hvf 3 heavy)" None
+check "the same call on a queued row is fine (it is not running yet)" "$(hvb add --task "train E" --agent tl-sonnet-high --owns hv/e >/dev/null; hvb update --id 5 --heavy true)" 0
+check "heavy false clears the flag" "$(hvb update --id 5 --heavy false)" 0
+check "  flag is gone" "$(hvf 5 heavy)" None
+check "setting heavy on a running row when no other heavy runs: allowed" "$(hvb update --id 1 --state returned >/dev/null; hvb update --id 3 --heavy true)" 0
+check "  and now row 1 cannot go back to running" "$(hvb update --id 1 --state running)" 1
+python3 "$B" status --project $hv 2>&1 | grep -q 'heavy rows' && bad "status: no warning with one heavy row running" || ok "status: no warning with one heavy row running"
+# An old board: rows with no `heavy` field at all.
+hvo=$T/hvold; mkdir -p $hvo/.claude/teamlead/.state
+printf '%s\n' '{"next_id":3,"tasks":[{"id":1,"task":"old running","agent":"tl-sonnet-low","owns":["o/a"],"state":"running","branch":null,"plan":null,"blocked_by":[],"notes":null,"worker":"ow1","created":"2026-01-01T00:00:00Z","updated":"2026-01-01T00:00:00Z"},{"id":2,"task":"old queued","agent":"tl-sonnet-low","owns":["o/b"],"state":"queued","branch":null,"plan":null,"blocked_by":[],"notes":null,"worker":null,"created":"2026-01-01T00:00:00Z","updated":"2026-01-01T00:00:00Z"}]}' > $hvo/.claude/teamlead/.state/board.json
+check "old board without the field: renders" "$(python3 "$B" render --project $hvo >/dev/null 2>&1; echo $?)" 0
+check "  old rows run and return as before" "$(python3 "$B" update --id 2 --state running --project $hvo >/dev/null 2>&1; echo $?)" 0
+check "  and a heavy row can start next to them (they are not heavy)" "$(python3 "$B" add --task h --agent tl-sonnet-low --owns o/c --heavy --project $hvo >/dev/null 2>&1; python3 "$B" update --id 3 --state running --project $hvo >/dev/null 2>&1; echo $?)" 0
+# The two worker-start paths run after the agent is already up: they go through, with a warning.
+check "dispatch path (worker-start --board 2) next to running heavy row 3: not refused (the agent is already running)" "$(python3 "$B" worker-start --id hw9 --board 2 --project $hv >/dev/null 2>"$T/hverr"; echo $?)" 0
+check "  row 2 is running" "$(hvf 2 state)" running
+check "  and it warned on stderr, naming both rows" "$(grep -c 'warning' "$T/hverr")" 1
+python3 "$B" status --project $hv 2>&1 | grep -q 'heavy rows .* are all running' && ok "  status flags two running heavy rows" || bad "  status flags two running heavy rows"
+# MCP schema and calls.
+mcphv=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | CLAUDE_PROJECT_DIR=$hv python3 "$B" --mcp)
+check "MCP schema: board_add and board_update both take heavy" "$(grep -o '"heavy"' <<<"$mcphv" | wc -l)" 2
+mcpp=$T/hvmcp; mkdir -p $mcpp
+mcpc(){ printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" | CLAUDE_PROJECT_DIR=$mcpp python3 "$B" --mcp; }
+mcpc board_add '{"tasks":[{"task":"m1","agent":"tl-sonnet-high","owns":["m/a"],"heavy":true},{"task":"m2","agent":"tl-sonnet-high","owns":["m/b"],"heavy":true}]}' >/dev/null
+mcpc board_update '{"id":1,"state":"running","worker":"mw1"}' >/dev/null
+mcpr=$(mcpc board_update '{"id":2,"state":"running"}')
+grep -q 'ERROR: refused' <<<"$mcpr" && grep -q 'heavy row 1' <<<"$mcpr" && ok "MCP board_update: the second heavy row to running is refused, naming row 1" || bad "MCP board_update refusal"
+
+echo "== GH#32: heavy rows are held back at dispatch and at a SendMessage resume (record.sh) =="
+hh=$T/hh; mkdir -p $hh/.claude/teamlead/.state; : > $hh/.claude/teamlead/.state/active
+hhb(){ python3 "$B" "$@" --project $hh >/dev/null 2>&1; }
+hhb add --task "train A" --agent tl-sonnet-high --owns hh/a --heavy                  # 1
+hhb add --task "train B" --agent tl-sonnet-high --owns hh/b --heavy                  # 2
+hhb add --task "plain C" --agent tl-sonnet-high --owns hh/c                          # 3
+hhb add --task "train D" --agent tl-sonnet-high --owns hh/d --heavy                  # 4
+hhL=$hh/.claude/teamlead/.state/events.log
+hhrow(){ python3 -c "import json;d=json.load(open('$hh/.claude/teamlead/.state/board.json'));t=[x for x in d['tasks'] if x['id']==$1][0];print(t['state'])"; }
+hhpre(){ printf '{"hook_event_name":"PreToolUse","cwd":"%s","tool_name":"Agent","prompt_id":"p","tool_input":{"subagent_type":"teamlead:tl-sonnet-high","description":"row %s","prompt":"Intro.\\nboard: %s\\nGoal."}}' "$hh" "$1" "$1"; }
+hhpost(){ printf '{"hook_event_name":"PostToolUse","cwd":"%s","tool_name":"Agent","tool_input":{"subagent_type":"teamlead:tl-sonnet-high","description":"row %s","prompt":"Intro.\\nboard: %s\\nGoal."},"tool_response":{"agentId":"%s"}}' "$hh" "$1" "$1" "$2"; }
+hhstart(){ printf '{"hook_event_name":"SubagentStart","cwd":"%s","agent_type":"teamlead:tl-sonnet-high","agent_id":"%s","session_id":"SH"}' "$hh" "$1"; }
+hhsm(){ printf '{"hook_event_name":"PreToolUse","cwd":"%s","tool_name":"SendMessage","tool_input":{"to":"%s","summary":"go on"}}' "$hh" "$1"; }
+isdeny(){ jq -e '.hookSpecificOutput.permissionDecision == "deny"' "$T/out" >/dev/null 2>&1; }
+ev "$(hhpre 1)" "$H/record.sh" >/dev/null
+isdeny && bad "first heavy dispatch is not denied" || ok "first heavy dispatch is allowed"
+ev "$(hhstart hh1)" "$H/record.sh" >/dev/null; ev "$(hhpost 1 hh1)" "$H/record.sh" >/dev/null
+check "  PostToolUse marks row 1 running" "$(hhrow 1)" running
+d0=$(grep -c '  dispatch ' $hhL)
+check "second heavy dispatch while row 1 runs: hook exits 0" "$(ev "$(hhpre 2)" "$H/record.sh")" 0
+isdeny && ok "  and denies it" || bad "  and denies it"
+jq -r .hookSpecificOutput.permissionDecisionReason "$T/out" 2>/dev/null | grep -q 'heavy row 1' && ok "  the reason names row 1" || bad "  the reason names row 1"
+jq -r .hookSpecificOutput.permissionDecisionReason "$T/out" 2>/dev/null | grep -q 'forget hh1' && ok "  and how to free it (forget <agent id>)" || bad "  and how to free it"
+check "  no dispatch line was recorded for the denied one" "$(grep -c '  dispatch ' $hhL)" "$d0"
+ev "$(hhpre 3)" "$H/record.sh" >/dev/null
+isdeny && bad "a non-heavy dispatch is never held back" || ok "a non-heavy dispatch is not affected"
+check "  (and its dispatch is recorded)" "$(grep -c '  dispatch ' $hhL)" "$((d0+1))"
+# A returned heavy row's worker may not be woken while another heavy row runs, either.
+hhb worker-stop --id hh1
+ev "$(hhpre 2)" "$H/record.sh" >/dev/null
+isdeny && bad "after row 1 returned, row 2 may be dispatched" || ok "after row 1 returned, row 2's dispatch is allowed"
+# Two dispatches in one message: row 2 was allowed but is not running yet, row 4 must wait.
+ev "$(hhpre 4)" "$H/record.sh" >/dev/null
+isdeny && ok "a second heavy dispatch before the first one is running (same message): denied" || bad "same-message second heavy dispatch denied"
+jq -r .hookSpecificOutput.permissionDecisionReason "$T/out" 2>/dev/null | grep -q 'heavy row 2' && ok "  naming the pending row 2" || bad "  naming the pending row 2"
+ev "$(hhstart hh2)" "$H/record.sh" >/dev/null; ev "$(hhpost 2 hh2)" "$H/record.sh" >/dev/null
+check "  row 2 is running after PostToolUse" "$(hhrow 2)" running
+check "  the pending record is cleared by it" "$([ -s $hh/.claude/teamlead/.state/heavy-pending ] && echo left || echo clear)" clear
+ev "$(hhpre 4)" "$H/record.sh" >/dev/null
+isdeny && ok "  row 4 is still denied, now because row 2 runs" || bad "  row 4 still denied"
+# A SendMessage resume of row 1's worker (heavy, returned) while row 2 runs.
+ev "$(hhsm hh1)" "$H/record.sh" >/dev/null
+isdeny && ok "SendMessage resume of a returned heavy row while another heavy row runs: denied" || bad "SendMessage resume denied"
+check "  row 1 stayed returned" "$(hhrow 1)" returned
+hhb worker-stop --id hh2
+ev "$(hhsm hh1)" "$H/record.sh" >/dev/null
+isdeny && bad "SendMessage resume is allowed once the other heavy row returned" || ok "SendMessage resume is allowed once the other heavy row returned"
+check "  and row 1 is running again" "$(hhrow 1)" running
+# Resume that cannot be denied: SubagentStart of a returned heavy row's worker next to a running heavy row.
+hhb worker-stop --id hh1                                   # row 1 returned
+hhb update --id 2 --state running --worker hh2             # row 2 running again
+rm -f $hh/.claude/teamlead/.state/plugin-bug-note
+ev "$(hhstart hh1)" "$H/record.sh" >/dev/null
+check "SubagentStart resume next to a running heavy row: row 1 is running (the agent is up, no refusal possible)" "$(hhrow 1)" running
+grep -q 'now both running' $hh/.claude/teamlead/.state/plugin-bug-note 2>/dev/null && ok "  and the lead gets a visible warning at its next prompt" || bad "  and the lead gets a visible warning"
+grep -q 'warn      board-notice' $hhL && ok "  and the ledger notes it" || bad "  and the ledger notes it"
+# Fail open: a board.py that crashes must not hold a dispatch back.
+fk=$T/hvfake; mkdir -p $fk/scripts $fk/hooks; cp "$H/lib.sh" "$H/record.sh" $fk/hooks/; printf '#!/usr/bin/env python3\nimport sys\nsys.exit(7)\n' > $fk/scripts/board.py
+printf '%s' "$(hhpre 4)" | CLAUDE_PLUGIN_ROOT=$fk "$fk/hooks/record.sh" >"$T/out" 2>&1; rc=$?
+check "board.py crashing (exit 7): the hook fails open, exit 0" "$rc" 0
+isdeny && bad "  ... and does not deny" || ok "  ... and does not deny"
+grep -q 'warn      heavy-check-failed  rc=7' $hhL && ok "  ... and the crash is logged, not swallowed" || bad "  ... and the crash is logged"
+printf 'this is not json' | "$H/record.sh" >"$T/out" 2>&1; check "garbage on stdin: exit 0" "$?" 0
+
+echo "== GH#32: standing constraints — state block and SubagentStart =="
+cn=$T/cn; mkdir -p $cn/.claude/teamlead/.state; : > $cn/.claude/teamlead/.state/active
+printf 'effort: medium\nopus: on-demand\n' > $cn/.claude/teamlead/settings.md
+check "no constraints.md: nothing printed" "$("$H/state.sh" $cn 2>&1 | grep -c 'Standing constraints')" 0
+printf '  \n\n\t\n' > $cn/.claude/teamlead/constraints.md
+check "a blank constraints.md: nothing printed" "$("$H/state.sh" $cn 2>&1 | grep -c 'Standing constraints')" 0
+printf 'One heavy job at a time.\nNever write to /tmp.\n' > $cn/.claude/teamlead/constraints.md
+cnout=$("$H/state.sh" $cn 2>&1)
+grep -q 'Standing constraints' <<<"$cnout" && grep -q '^One heavy job at a time\.$' <<<"$cnout" && grep -q '^Never write to /tmp\.$' <<<"$cnout" && ok "constraints.md is printed in the state block" || bad "constraints.md is printed in the state block"
+cnrs=$(echo '{"hook_event_name":"SessionStart","source":"compact","session_id":"CS","cwd":"'$cn'"}' | "$H/restore.sh" 2>&1)
+grep -q 'One heavy job at a time' <<<"$cnrs" && ok "  and by SessionStart (compact) via restore.sh" || bad "  and by SessionStart (compact)"
+cnrs=$(echo '{"hook_event_name":"SessionStart","source":"resume","session_id":"CS","cwd":"'$cn'"}' | "$H/restore.sh" 2>&1)
+grep -q 'One heavy job at a time' <<<"$cnrs" && ok "  and by SessionStart (resume)" || bad "  and by SessionStart (resume)"
+head -c 6000 /dev/zero | tr '\0' 'x' > $cn/.claude/teamlead/constraints.md; printf '\nTAILMARK\n' >> $cn/.claude/teamlead/constraints.md
+cnbig=$("$H/state.sh" $cn 2>&1)
+grep -q 'constraints.md truncated' <<<"$cnbig" && ok "an oversized constraints.md says visibly that it was cut" || bad "an oversized constraints.md says it was cut"
+grep -q TAILMARK <<<"$cnbig" && bad "  the cut text is not shown" || ok "  the cut text is not shown"
+check "  the shown part is capped at 4000 bytes" "$(grep -c '^x\{4000\}$' <<<"$cnbig")" 1
+printf 'One heavy job at a time.\nNever write to /tmp.\n' > $cn/.claude/teamlead/constraints.md
+# SubagentStart: one JSON, either note optional. A repo ahead of origin gives the stale-base note.
+cno="$T/cn-origin.git"; git init -q --bare "$cno"
+cns="$T/cn-seed"; git init -q "$cns"; git -C "$cns" config user.email t@t.t; git -C "$cns" config user.name t
+echo one > "$cns/f"; git -C "$cns" add -A >/dev/null; git -C "$cns" commit -qm one
+git -C "$cns" push -q "$cno" HEAD:refs/heads/main 2>/dev/null; git -C "$cno" symbolic-ref HEAD refs/heads/main
+cnp="$T/cn-clone"; git clone -q "$cno" "$cnp" 2>/dev/null; git -C "$cnp" config user.email t@t.t; git -C "$cnp" config user.name t
+mkdir -p "$cnp/.claude/teamlead/.state"; : > "$cnp/.claude/teamlead/.state/active"
+cnev(){ printf '{"hook_event_name":"SubagentStart","cwd":"%s","agent_type":"teamlead:tl-sonnet-high","agent_id":"%s"}' "$1" "${2:-cnw1}" | "$H/record.sh" >"$T/cnout" 2>"$T/cnerr"; echo $?; }
+check "neither note (clone equals origin, no constraints): exit 0" "$(cnev "$cnp")" 0
+[ ! -s "$T/cnout" ] && ok "  prints nothing" || bad "  prints nothing"
+printf 'Rule from the user.\n' > $cnp/.claude/teamlead/constraints.md
+check "constraints only: exit 0" "$(cnev "$cnp")" 0
+check "  valid JSON, SubagentStart" "$(jq -r .hookSpecificOutput.hookEventName "$T/cnout" 2>/dev/null)" SubagentStart
+jq -r .hookSpecificOutput.additionalContext "$T/cnout" 2>/dev/null | grep -q '^Rule from the user\.$' && ok "  carries the rule" || bad "  carries the rule"
+jq -r .hookSpecificOutput.additionalContext "$T/cnout" 2>/dev/null | grep -q 'fast-forward\|merge --ff-only' && bad "  and no stale-base note" || ok "  and no stale-base note"
+echo two > "$cnp/f"; git -C "$cnp" commit -qam two; cnsha=$(git -C "$cnp" rev-parse HEAD)
+check "both notes: exit 0" "$(cnev "$cnp")" 0
+check "  exactly ONE JSON document on stdout" "$(jq -s length "$T/cnout" 2>/dev/null)" 1
+cnctx=$(jq -r .hookSpecificOutput.additionalContext "$T/cnout" 2>/dev/null)
+case "$cnctx" in *"git merge --ff-only $cnsha"*"Rule from the user."*) ok "  carries the stale-base command and the rule";; *) bad "  carries the stale-base command and the rule";; esac
+rm -f $cnp/.claude/teamlead/constraints.md
+check "stale-base note only: exit 0" "$(cnev "$cnp")" 0
+check "  one JSON, no constraints text" "$(jq -s length "$T/cnout" 2>/dev/null)/$(jq -r .hookSpecificOutput.additionalContext "$T/cnout" | grep -c 'Standing constraints')" "1/0"
+# Read from the main checkout, never the worker's worktree (which does not carry a gitignored file).
+printf 'Main-checkout rule.\n' > $cnp/.claude/teamlead/constraints.md
+cnw="$T/cn-wt"; git -C "$cnp" worktree add -q -b worktree-agent-cnw1 "$cnw" 2>/dev/null
+mkdir -p "$cnw/.claude/teamlead"; printf 'WORKTREE COPY\n' > "$cnw/.claude/teamlead/constraints.md"
+check "event fired from inside the worker's worktree: exit 0" "$(cnev "$cnw")" 0
+cnctx=$(jq -r .hookSpecificOutput.additionalContext "$T/cnout" 2>/dev/null)
+case "$cnctx" in *"Main-checkout rule."*) ok "  the main checkout's file is used";; *) bad "  the main checkout's file is used";; esac
+case "$cnctx" in *"WORKTREE COPY"*) bad "  the worktree's copy is ignored";; *) ok "  the worktree's copy is ignored";; esac
+head -c 6000 /dev/zero | tr '\0' 'y' > $cnp/.claude/teamlead/constraints.md
+check "oversized: exit 0" "$(cnev "$cnp")" 0
+jq -r .hookSpecificOutput.additionalContext "$T/cnout" 2>/dev/null | grep -q 'constraints.md truncated' && ok "  the worker is told it was cut" || bad "  the worker is told it was cut"
+printf ' \n' > $cnp/.claude/teamlead/constraints.md
+check "blank file counts as absent for the worker too (only the stale-base note remains)" "$(cnev "$cnp" >/dev/null; jq -r .hookSpecificOutput.additionalContext "$T/cnout" 2>/dev/null | grep -c 'Standing constraints')/$(jq -s length "$T/cnout")" "0/1"
+cnpn=$T/cn-nogit; mkdir -p $cnpn/.claude/teamlead/.state; : > $cnpn/.claude/teamlead/.state/active; printf 'Plain rule.\n' > $cnpn/.claude/teamlead/constraints.md
+check "a non-git project (no stale-base note possible) still delivers it" "$(cnev "$cnpn" >/dev/null; jq -r .hookSpecificOutput.additionalContext "$T/cnout" 2>/dev/null | grep -c '^Plain rule\.$')" 1
+grep -q 'constraints.md' "$SK" && grep -q 'every tracked worker gets it automatically' "$SK" && grep -q 'Delete the line when they' "$SK" && ok "skill: the lead records and lifts constraints.md, workers get it automatically" || bad "skill: constraints.md paragraph"
+
+echo "== GH#32: orphaned-row notice on resume (restore.sh) =="
+orp=$T/or; mkdir -p $orp/.claude/teamlead/.state; : > $orp/.claude/teamlead/.state/active
+printf 'effort: medium\nopus: on-demand\n' > $orp/.claude/teamlead/settings.md
+orL=$orp/.claude/teamlead/.state/events.log; orBJ=$orp/.claude/teamlead/.state/board.json
+orb(){ python3 "$B" "$@" --project $orp >/dev/null 2>&1; }
+orst(){ printf '{"hook_event_name":"SubagentStart","cwd":"%s","agent_type":"teamlead:tl-sonnet-high","agent_id":"%s","session_id":"%s"}' "$orp" "$1" "$2"; }
+orsp(){ printf '{"hook_event_name":"SubagentStop","cwd":"%s","agent_type":"teamlead:tl-sonnet-high","agent_id":"%s","last_assistant_message":"done"}' "$orp" "$1"; }
+orrs(){ printf '{"hook_event_name":"SessionStart","source":"%s","session_id":"%s","cwd":"%s"}' "$1" "$2" "$orp" | "$H/restore.sh" 2>&1; }
+for i in 1 2 3 4 5 6; do orb add --task "row $i" --agent tl-sonnet-high --owns or/$i; done
+# 1 oa: killed, same session. 2 ob: killed after a pause line (a pause is not a stop). 3 oc: returned normally.
+# 4 od: killed 10 hours ago (aged out of the ledger's outstanding list). 5 oe: another session's worker. 6: no worker.
+for w in "1 oa" "2 ob" "3 oc" "4 od"; do set -- $w; ev "$(orst $2 S1)" "$H/record.sh" >/dev/null; orb worker-start --id $2 --board $1; done
+printf '%s  pause     agent=teamlead:tl-sonnet-high  id=ob\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> $orL
+ev "$(orsp oc)" "$H/record.sh" >/dev/null
+tenh=$(date -u -d '-10 hours' +%Y-%m-%dT%H:%M:%SZ); sed -i "s/^[^ ]*\(  start .*id=od  .*\)\$/$tenh\1/" $orL
+for w in oa ob; do sed -i "s/^[^ ]*\(  start .*id=$w  .*\)\$/$(date -u -d '-30 minutes' +%Y-%m-%dT%H:%M:%SZ)\1/" $orL; done
+orsnap(){ cksum < $orBJ; grep -vc '^$' $orL; }
+for src in compact clear startup; do
+  o=$(orrs $src S1)
+  check "source=$src: no orphan notice" "$(grep -c 'did not survive the restart' <<<"$o")" 0
+done
+# oe belongs to another (dead) session and started before this one: the old sweep closes it out, no notice.
+ev "$(orst oe S0)" "$H/record.sh" >/dev/null; orb worker-start --id oe --board 5
+sed -i "s/^[^ ]*\(  start .*id=oe  .*\)\$/$(date -u -d '-3 days' +%Y-%m-%dT%H:%M:%SZ)\1/" $orL
+sleep 1
+o=$(orrs resume S1)
+check "source=resume: one notice for each of oa, ob (paused) and od (aged out)" "$(grep -c 'did not survive the restart' <<<"$o")" 3
+grep -q 'Row 1 .*worker oa' <<<"$o" && ok "  names row 1 and worker oa" || bad "  names row 1 and worker oa"
+grep -q 'worker oa (started 20[0-9-]*T[0-9:]*Z, no stop since)' <<<"$o" && ok "  with the start time" || bad "  with the start time"
+grep -q 'Row 2 .*worker ob' <<<"$o" && ok "  a pause line is not a stop: ob is listed" || bad "  ob is listed"
+grep -q 'Row 4 .*worker od (started [^)]*over four hours ago' <<<"$o" && ok "  an aged-out worker is listed and says so" || bad "  an aged-out worker is listed"
+grep -q 'worker oc' <<<"$o" && bad "  a worker that stopped is not listed" || ok "  a worker that stopped (oc) is not listed"
+grep -q 'worker oe' <<<"$o" && bad "  another session's worker is not in this notice" || ok "  another session's worker (oe) is not in this notice (the sweep closes it)"
+grep -q 'SendMessage to oa' <<<"$o" && grep -q "forget oa --project \"$orp\"" <<<"$o" && ok "  gives both ways out, with the exact forget command" || bad "  gives both ways out"
+grep -q 'did not survive the restart or cannot be confirmed alive' <<<"$o" && ok "  wording: not claiming certainty" || bad "  wording"
+grep -q 'may hold uncommitted work' <<<"$o" && ok "  says nothing was changed and why" || bad "  says nothing was changed"
+check "  rows 1, 2, 4 are still running (a notice changes nothing)" "$(for r in 1 2 4; do python3 -c "import json;print([t['state'] for t in json.load(open('$orBJ'))['tasks'] if t['id']==$r][0])"; done | tr '\n' ' ')" "running running running "
+grep -qE '  cancel .*id=o[abd]  ' $orL && bad "  no cancel was written for them" || ok "  no cancel was written for them"
+# After a SendMessage wake-up the worker is alive in this process: not an orphan of it.
+boot=$(date -u -d '-5 seconds' +%Y-%m-%dT%H:%M:%SZ)
+ev "$(printf '{"hook_event_name":"PreToolUse","cwd":"%s","tool_name":"SendMessage","tool_input":{"to":"oa","summary":"carry on"},"session_id":"S1"}' "$orp")" "$H/record.sh" >/dev/null
+check "after SendMessage resumes oa: not listed for the process that booted before it" "$(python3 "$B" orphans --session S1 --before "$boot" --project $orp | awk '{print $2}' | tr '\n' ' ')" "ob od "
+# ... and after another kill and another resume it is reported again.
+sleep 1
+before=$(orsnap)
+o2=$(orrs resume S1)
+check "  the second notice changed neither board.json nor the ledger" "$(orsnap)" "$before"
+grep -q 'Row 1 .*worker oa' <<<"$o2" && ok "a later resume after another kill lists oa again" || bad "a later resume lists oa again"
+check "no session id: no notice, no crash" "$(printf '{"hook_event_name":"SessionStart","source":"resume","cwd":"%s"}' "$orp" | "$H/restore.sh" 2>&1 | grep -c 'did not survive')" 0
+check "orphans on a project with no board: prints nothing, creates nothing" "$(python3 "$B" orphans --session S1 --project $T/or-none 2>&1 | wc -l)/$([ -e $T/or-none/.claude ] && echo made || echo none)" "0/none"
+
+echo "== GH#32: worker instructions, skill and docs =="
+ENFDOC="$CLAUDE_PLUGIN_ROOT/docs/enforcement.md"
+for ag in "$CLAUDE_PLUGIN_ROOT"/agents/tl-*.md; do
+  grep -q 'When you are resumed' "$ag" && grep -q 'check whether a copy of it is already running' "$ag" && grep -q 'do not start a second one' "$ag" \
+    && ok "  $(basename "$ag"): check for a running copy after a resume" || bad "  $(basename "$ag"): check for a running copy after a resume"
+done
+grep -q 'Heavy rows go one at a time' "$SK" && grep -q 'heavy: true' "$SK" && ok "skill: right-sizing says heavy rows run one after another" || bad "skill: right-sizing heavy rows"
+grep -q 'mark the heavy rows `heavy: true`' "$SK" && grep -q 'constraints.md` holds the rules' "$SK" && ok "skill: the unattended-run reminder" || bad "skill: the unattended-run reminder"
+grep -q 'did not survive the' "$SK" && ok "skill: explains the orphaned-row notice" || bad "skill: explains the orphaned-row notice"
+check "the new text names no memory-pressure machinery (not part of the product)" "$(grep -rliE 'oomd|cgroup|memory\.pressure|claude\.slice' "$SK" "$CLAUDE_PLUGIN_ROOT/agents" "$H" "$B" 2>/dev/null | wc -l)" 0
+grep -q 'heavy-check' "$ENFDOC" && grep -q 'constraints.md' "$ENFDOC" && grep -q 'Orphaned rows (GH#32)' "$ENFDOC" && ok "enforcement.md documents heavy rows, constraints.md and the orphan notice" || bad "enforcement.md documents the GH#32 mechanisms"
+grep -q 'constraints.md' "$CLAUDE_PLUGIN_ROOT/README.md" && grep -q 'Heavy rows' "$CLAUDE_PLUGIN_ROOT/README.md" && ok "README lists them" || bad "README lists the GH#32 mechanisms"
+check "plugin.json is 2.13.0 or later and has a CHANGELOG entry" "$(v=$(jq -r .version "$CLAUDE_PLUGIN_ROOT/.claude-plugin/plugin.json"); grep -c "^## $v " "$CLAUDE_PLUGIN_ROOT/CHANGELOG.md")" 1
+# --- GH#32 end
+
 echo "== test.sh never writes a real project's board, wherever TMPDIR points (2026-11-09 incident) =="
 # A worker ran ./test.sh with TMPDIR inside its worktree; the fixtures then lived
 # under the real project and hooks/board.py resolved them up to its real board.

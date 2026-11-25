@@ -10,7 +10,8 @@ Two front ends over the same core:
   MCP   board.py --mcp                (the agent, as tool calls)
 
 Commands: add, update, remove, list, status, check, render, clean, drop,
-          forget, hold, release, held, held-noted, ledger, refused, worker-start, worker-stop.
+          forget, hold, release, held, held-noted, ledger, orphans, refused, heavy-check,
+          worker-start, worker-stop.
   Read-only: list, status, check, held, ledger, refused.  Everything else writes and goes
   through _cli_write_project: refused for a worker (cwd in an agent worktree of
   the project whose board it is) and for a blank/valueless --project.
@@ -606,6 +607,8 @@ def render(db: dict) -> str:
         task, pl = t["task"], t.get("plan")
         if pl and not task.rstrip().endswith(pl):
             task = f"{task} — {pl}"
+        if t.get("heavy"):
+            task = f"{task} [heavy]"
         return (f"| {tick} | {t['id']} | {task} | "
                 f"{'`'+t['agent']+'`' if t.get('agent') else ''} | {owns} | {st} | "
                 f"{t.get('branch') or '—'} |")
@@ -650,11 +653,18 @@ def save(db: dict, project=None) -> None:
 
 # ---- operations -------------------------------------------------------------
 
-def op_add(db, task, agent=None, owns=None, plan=None, blocked_by=None, **_):
+def _truthy(v) -> bool:
+    """MCP sends a JSON boolean, the CLI a string (`--heavy`, `--heavy true|false`)."""
+    return v.strip().lower() in ("1", "true", "yes", "on") if isinstance(v, str) else bool(v)
+
+
+def op_add(db, task, agent=None, owns=None, plan=None, blocked_by=None, heavy=None, **_):
     t = {"id": db["next_id"], "task": task, "agent": agent,
          "owns": _norm_owns(owns), "state": "blocked" if blocked_by else "queued",
          "branch": None, "plan": plan, "blocked_by": blocked_by or [],
          "notes": None, "worker": None, "created": now(), "updated": now()}
+    if _truthy(heavy):                  # absent = false: old rows and boards carry no field
+        t["heavy"] = True
     db["next_id"] += 1
     db["tasks"].append(t)
     return t
@@ -676,9 +686,32 @@ def _auto_unblock(db) -> None:
             t["state"] = "queued"
 
 
-def op_update(db, id, **kw):
+# GH#32: at most one `heavy` row (training, builds, GPU work) runs at a time. The limit is
+# this constant on purpose: no setting, no resource names.
+HEAVY_PENDING_SECS = 120      # a heavy dispatch the hook allowed, until PostToolUse marks the row running
+
+
+def _heavy_running(db, exclude_id=None):
+    return next((t for t in db["tasks"] if t.get("heavy") and t["state"] == "running"
+                 and t["id"] != exclude_id), None)
+
+
+def _heavy_refusal(other, why="is already running") -> str:
+    """The message for a refused heavy start. It names the other row and says how to free it,
+    because a dead worker's `running` row would otherwise block every heavy row for good."""
+    w = other.get("worker")
+    script = os.path.abspath(__file__)
+    free = (f"If its worker is dead, resume it with SendMessage to {w}, or requeue the row with: "
+            f'python3 {script} forget {w} --project "$PWD"'
+            if w else "It has no worker recorded: board_update it to returned or queued")
+    return (f"refused — heavy row {other['id']} ({other['task'][:60]}) {why}; only one heavy row "
+            f"may run at a time. Wait for it to return. {free}.")
+
+
+def _update(db, id, enforce_heavy, **kw):
     for t in db["tasks"]:
         if t["id"] == int(id):
+            was = (t["state"] == "running", bool(t.get("heavy")))
             for k in ("task", "agent", "state", "branch", "plan", "notes", "worker"):
                 if kw.get(k) is not None:
                     t[k] = kw[k]
@@ -686,10 +719,32 @@ def op_update(db, id, **kw):
                 t["owns"] = _norm_owns(kw["owns"])
             if kw.get("blocked_by") is not None:
                 t["blocked_by"] = kw["blocked_by"]
+            if kw.get("heavy") is not None:
+                if _truthy(kw["heavy"]):
+                    t["heavy"] = True
+                else:
+                    t.pop("heavy", None)
+            # Refused when this edit makes a heavy row running next to another one: moving it
+            # to running, or setting the flag on a row that is already running.
+            if enforce_heavy and t.get("heavy") and t["state"] == "running" and was != (True, True):
+                other = _heavy_running(db, t["id"])
+                if other:
+                    raise ValueError(_heavy_refusal(other))
             t["updated"] = now()
             _auto_unblock(db)
             return t
     raise KeyError(f"no task with id {id}")
+
+
+def op_update(db, id, **kw):
+    return _update(db, id, True, **kw)
+
+
+def op_dispatch(db, id, **kw):
+    """worker_start's update: the agent has already launched (PostToolUse), so refusing
+    here would only leave a working agent on a `queued` row. record.sh's PreToolUse check
+    is the refusal; this one goes through and worker_start warns."""
+    return _update(db, id, False, **kw)
 
 
 def _strip_blocked_by(db, gone: set[int]) -> list[int]:
@@ -954,9 +1009,76 @@ def worker_start(agent_id, project=None, board=None, branch=None):
     if not j.exists():
         return None
     if board is not None:
-        return mutate(op_update, project=project, id=board, state="running",
-                       worker=agent_id, branch=branch)
-    return mutate(op_worker_resume, project=project, agent_id=agent_id)
+        row = mutate(op_dispatch, project=project, id=board, state="running",
+                     worker=agent_id, branch=branch)
+    else:
+        row = mutate(op_worker_resume, project=project, agent_id=agent_id)
+    if row is not None:
+        _heavy_pending(project, drop=row["id"])
+        # GH#32: the agent is already running, so a second heavy row cannot be refused here
+        # (record.sh's PreToolUse check does that). Say so visibly instead; record.sh passes
+        # a stderr line on exit 0 to the lead's next prompt.
+        other = _heavy_running(load(project), row["id"]) if row.get("heavy") else None
+        if other:
+            print(f"warning — heavy rows {other['id']} and {row['id']} are now both running "
+                  f"(worker {other.get('worker')} and {agent_id}): the agent was already running, so this "
+                  f"could not be refused. Only one heavy row should run at a time: let one return "
+                  f"before the other goes on.", file=sys.stderr)
+    return row
+
+
+def _heavy_pending(project, drop=None, add=None, others_of=None) -> list[int]:
+    """A heavy dispatch the PreToolUse hook allowed is not `running` until PostToolUse runs,
+    so two heavy dispatches in one message would both pass. .state/heavy-pending holds one
+    "<epoch> <row id>" line for each allowed dispatch, for HEAVY_PENDING_SECS. drop/add edit
+    it; others_of=N returns the fresh ids other than N. Callers hold the board lock or are
+    worker_start, which runs after mutate released it."""
+    f = root(project) / ".state" / "heavy-pending"
+    t0 = int(datetime.datetime.now().timestamp())
+    keep = []
+    for line in (f.read_text(errors="replace").splitlines() if f.exists() else []):
+        a = line.split()
+        if len(a) == 2 and a[0].isdigit() and a[1].isdigit() and t0 - int(a[0]) <= HEAVY_PENDING_SECS:
+            if int(a[1]) != drop and int(a[1]) != add:
+                keep.append((int(a[0]), int(a[1])))
+    if add is not None:
+        keep.append((t0, add))
+    if drop is not None or add is not None:
+        if keep:
+            _atomic_write(f, "".join(f"{t} {i}\n" for t, i in keep))
+        elif f.exists():
+            f.unlink()
+    return [i for _, i in keep if i != others_of]
+
+
+def heavy_check(project, board=None, worker=None, claim=False):
+    """GH#32, for record.sh's PreToolUse hooks: None when the dispatch of heavy row `board`
+    (or the SendMessage resume of the returned heavy row `worker` holds) may go ahead, else the
+    refusal text. Another heavy row that is `running`, or was allowed a moment ago and is still
+    `queued` (two dispatches in one message), refuses. claim=True records this one as pending
+    until worker_start sees it running. No board, no such row, a row that is not heavy: None."""
+    j, _ = _paths(project)
+    if not j.exists():
+        return None
+    with _board_lock(project):
+        db = load(project)
+        row = next((t for t in db["tasks"] if (t["id"] == board if board is not None else
+                    t.get("worker") == worker and t["state"] == "returned")), None)
+        if row is None or not row.get("heavy"):
+            return None
+        other = _heavy_running(db, row["id"])
+        if other:
+            return _heavy_refusal(other)
+        by_id = {t["id"]: t for t in db["tasks"]}
+        for i in _heavy_pending(project, others_of=row["id"]):
+            if by_id.get(i, {}).get("state") == "queued":
+                o = by_id[i]
+                return (f"refused — heavy row {o['id']} ({o['task'][:60]}) was dispatched a moment ago "
+                        f"and is not running yet; only one heavy row may run at a time. Dispatch this "
+                        f"one after that worker has returned.")
+        if claim:
+            _heavy_pending(project, add=row["id"])
+    return None
 
 
 def worker_stop(agent_id, project=None):
@@ -1260,6 +1382,26 @@ def ledger(project=None) -> dict:
             "started": started, "session": session}
 
 
+def orphans(project=None, session=None, before=None) -> list[dict]:
+    """GH#32: `running` rows whose worker has a start/resume line and no later return/cancel,
+    started by THIS session id (restore.sh's forget skips those on a same-id resume, so they
+    stay `running`). Workers aged out to `abandoned` count: the age-out only stops the ledger
+    counting them. A `pause` is not a stop. `before` (default: now) is the boot of the
+    process asking: a worker (re)started after it, e.g. by SendMessage, is alive in that process
+    and is not listed. Liveness is not probed: this lists what the ledger cannot confirm."""
+    lg = ledger(project)
+    out_ids = set(lg["outstanding"]) | set(lg["abandoned"])
+    before = before or now()
+    out = []
+    for t in load(project)["tasks"]:
+        w = t.get("worker")
+        if t["state"] == "running" and w in out_ids and session and lg["session"].get(w) == session \
+                and lg["started"].get(w, "") <= before:
+            out.append({"row": t["id"], "agent": w, "started": lg["started"][w],
+                        "aged_out": w in lg["abandoned"]})
+    return out
+
+
 # ---- MCP (stdio JSON-RPC, no dependencies) ----------------------------------
 
 TOOLS = [
@@ -1278,7 +1420,9 @@ TOOLS = [
              "owns": {"type": "array", "items": {"type": "string"},
                       "description": "Write scope. Omit for read-only tasks."},
              "plan": {"type": "string", "description": "Plan step id this implements, e.g. I2."},
-             "blocked_by": {"type": "array", "items": {"type": "integer"}}}}}}}},
+             "blocked_by": {"type": "array", "items": {"type": "integer"}},
+             "heavy": {"type": "boolean", "description": "Training, build or GPU work: at most one heavy "
+                       "row runs at a time (moving a second one to running is refused)."}}}}}}},
     {"name": "board_update",
      "description": "Update a task: state (queued/running/returned/merged/blocked), branch, "
                     "agent, owns, or notes. Set notes when merging to record HOW it was solved.",
@@ -1290,6 +1434,8 @@ TOOLS = [
          "notes": {"type": "string", "description": "How it was solved. Recorded permanently."},
          "task": {"type": "string"},
          "worker": {"type": "string", "description": "Worker agent_id, set by worker-start."},
+         "heavy": {"type": "boolean", "description": "Mark or unmark the row as heavy work. Refused when "
+                   "it would make a second heavy row running."},
          "blocked_by": {"type": "array", "items": {"type": "integer"}}}}},
 ]
 
@@ -1414,7 +1560,7 @@ def main(argv):
         proj = _cli_write_project(proj)
         if kw.get("id") is None:
             print("usage: board.py update --id N [--state s] [--branch b] [--agent a] "
-                 "[--owns p,...] [--notes n] [--worker w]", file=sys.stderr)
+                 "[--owns p,...] [--notes n] [--worker w] [--heavy true|false]", file=sys.stderr)
             return 1
         print(json.dumps(mutate(op_update, project=proj, **kw), indent=2))
     elif cmd == "remove":
@@ -1498,6 +1644,10 @@ def main(argv):
                   + (f"  (hold lapsed: {h['lapsed']})" if h["lapsed"] else "")
                   + ("  (new work since the hold)" if h["changed"] and not h["lapsed"] else ""))
         probs = validate(db) + check_git(db, proj) + check_plan(db, proj)
+        hv = [t["id"] for t in live if t.get("heavy") and t["state"] == "running"]
+        if len(hv) > 1:
+            probs.append(f"heavy rows {', '.join(map(str, hv))} are all running: only one heavy row "
+                         f"should run at a time")
         for p_ in probs:
             print(f"  ! {p_}")
     elif cmd in ("hold", "release"):
@@ -1530,6 +1680,15 @@ def main(argv):
             print(rid, path)
     elif cmd == "ledger":
         print(json.dumps(ledger(proj), indent=2))
+    elif cmd == "orphans":                      # restore.sh on resume: "<row> <agent> <started> <aged-out|->" per line
+        for o in orphans(proj, kw.get("session"), kw.get("before")):
+            print(o["row"], o["agent"], o["started"], "aged-out" if o["aged_out"] else "-")
+    elif cmd == "heavy-check":                  # record.sh PreToolUse: exit 3 + the refusal on stdout
+        proj = _cli_write_project(proj, hook_ok=True)    # --claim writes .state/heavy-pending
+        msg = heavy_check(proj, board=kw.get("board"), worker=kw.get("worker"), claim="claim" in kw)
+        if msg:
+            print(msg)
+            return 3
     elif cmd == "forget":
         proj = _cli_write_project(proj, hook_ok=True)    # restore.sh's session-start sweep
         print(json.dumps(forget(pos or ["all"], proj,
@@ -1564,7 +1723,8 @@ def main(argv):
     else:
         print(f"unknown command {cmd}")
         print("commands: add, update, remove, list, status, check, render, clean, "
-              "drop, forget, hold, release, held, held-noted, ledger, worker-start, worker-stop")
+              "drop, forget, hold, release, held, held-noted, ledger, orphans, heavy-check, "
+              "worker-start, worker-stop")
         return 1
     return 0
 

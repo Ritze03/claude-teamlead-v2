@@ -43,6 +43,9 @@ impossible to break rather than merely discouraged:
   (outside the project it asks you first).
 - **Stale worktree base** — Claude Code branches a worker's worktree from `origin/HEAD`, so unpushed local commits can be missing. When your checkout is ahead of origin, each worker is told at start to fast-forward to your exact commit first. Optional: `{"worktree":{"baseRef":"head"}}` in a project's `.claude/settings.local.json` makes Claude Code branch from your current HEAD directly (whichever branch that is).
 - **Restore** — after `/clear` or a compaction, open state is re-injected automatically.
+- **Heavy rows** — a board row marked `heavy` (training, builds, GPU work) cannot run next to another heavy row: moving a second one to `running`, or dispatching its worker, is refused, naming the row in the way and how to free it if its worker is dead. At most one heavy row runs at a time.
+- **Standing constraints** — rules you state once for the whole run ("one heavy job at a time") go in `.claude/teamlead/constraints.md`; the lead is shown the file after every compaction and resume, and every worker gets it at start.
+- **Orphaned rows on resume** — resuming a session whose workers were killed lists each row still `running` whose worker never stopped, with the two ways out (wake it with `SendMessage`, or requeue it with `forget`). Nothing is changed for you.
 - **Merged means merged** — a task marked merged whose branch still has unmerged commits is
   caught against git, not taken on trust.
 
@@ -249,6 +252,7 @@ Open tasks, workers still out, and anything the checks would flag.
 .claude/teamlead/
 ├── settings.md      effort / opus
 ├── board.md         live working set
+├── constraints.md   standing rules for the run (optional, the lead writes it)
 ├── plan/            plan files you open
 ├── brainstorm/      live brainstorm runs
 └── .state/          hook-owned, never hand-edited

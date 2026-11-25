@@ -4,6 +4,18 @@ Newest first. One line per change, commit id at the end.
 
 Versioning: every push that changes what users get bumps `.claude-plugin/plugin.json` and adds an entry here.
 
+## 2.13.0 — 2026-11-25
+
+An unattended run no longer starts two heavy workers at once, standing rules survive a compaction, and a resume says which `running` rows lost their workers (#32, proposals 1, 2, 3, 5 and 6; the memory-check helper, 4, is not part of the product).
+
+- Heavy rows (#32): a board row can carry `heavy` (`board_add` / `board_update` `heavy: true`, CLI `--heavy [true|false]`; no field means false, so old boards are unchanged). `board.md` marks it as `[heavy]` after the task. At most one heavy row is `running`: `board_update` / `update` moving a second one to `running`, or setting `heavy` on a `running` row next to another, is refused under the board lock, naming the other row and how to free it if its worker is dead (resume it, or `board.py forget <agent id>`). The limit is a constant: no setting, no resource names.
+- `record.sh` denies the dispatch itself (PreToolUse(Agent), brief with `board: N`) for a heavy row while another heavy row runs, or was allowed a moment ago and is not running yet (two dispatches in one message; `.state/heavy-pending`, 120 s). A `board.py` failure lets the dispatch through. PostToolUse and SubagentStart cannot refuse an agent that is already up: `worker-start` goes through, warns, and the warning reaches the lead's next prompt; `board.py status` flags two running heavy rows. A PreToolUse(SendMessage) check for waking a returned heavy row is in place, but `hooks.json` matches `Agent` only, so it only fires where the harness delivers that event.
+- Standing constraints (#32): `.claude/teamlead/constraints.md`, plain text the lead writes when the user states a rule for the whole run. `state.sh` prints it at every SessionStart (compact, resume, clear) and on activation; SubagentStart hands it to every tracked worker in the same single `additionalContext` JSON as the stale-base note (either may be absent). Read from the main checkout, cut at 4000 bytes with a visible note, blank or missing prints nothing. The teamlead skill tells the lead to record and lift rules there; workers get them without repeating them in briefs.
+- Resume notice (#32): on `resume`, `restore.sh` prints one line per `running` row whose worker started in this same session id and has no later return or cancel (a `pause` is not a stop; a worker aged out to `abandoned` is included): row, agent id, start time, `SendMessage` to wake it or the exact `forget` command to requeue. Notice only, nothing is requeued, since a worktree may hold uncommitted work. The wording says the worker did not survive the restart or cannot be confirmed alive (no liveness probe). Not printed on compact, clear or startup. New read-only `board.py orphans --session S [--before TS]`.
+- Worker agents: after a resume, check whether a copy of a long job is already running before restarting it (#32).
+- Teamlead skill: right-sizing sends training, builds and GPU work one at a time as `heavy` rows; the unattended-run reminder says to mark heavy rows and check `constraints.md` (#32).
+- test: 1930 checks.
+
 ## 2.12.1 — 2026-11-21
 
 The Stop gate no longer blocks, turn after turn, on a merged row's worktree it cannot get rid of (#31).

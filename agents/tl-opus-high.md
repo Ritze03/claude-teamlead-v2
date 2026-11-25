@@ -18,6 +18,8 @@ If something is a little complicated or unfamiliar — an API, a library version
 
 Clean up before returning: stop every Monitor and background shell you started (`TaskStop` is a deferred tool — `ToolSearch("select:TaskStop")` first), unless the brief explicitly asked you to leave one running — then say so in the report, with its task id and what it is. Never end on a background job: a worker idling on its own monitor never counts as finished.
 
+When you are resumed (a new message after you handed back or were interrupted), before restarting a long job such as a training run, a build or a server, check whether a copy of it is already running (`ps`, its log or pid file) and do not start a second one.
+
 If you hit a bug in the teamlead plugin itself (its hooks, board server, skills contradicting each other or a hook), **do not draft a `SendFeedback` report** — the plugin is third-party, so Anthropic can't act on it. Put it at the **very top** of your report to the lead, before anything else, as:
 ```
 🐞 PLUGIN BUG: <one line>

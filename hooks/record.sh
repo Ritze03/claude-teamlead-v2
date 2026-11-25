@@ -31,7 +31,28 @@ tl_board_call() {
   if [ "$rc" -ne 0 ]; then
     echo "[teamlead] board: $err" >&2
     tl_event "warn      board-refused  id=$aid  board=$bid  msg=$(printf '%s' "$err" | tr '\n' ' ' | cut -c1-100)"
+  elif [ -n "$err" ]; then
+    # GH#32: a warning on exit 0 (a heavy row resumed next to another one: the agent was already
+    # running, so it could not be refused). mode.sh prints this file once, at the lead's next prompt.
+    tl_event "warn      board-notice  id=$aid  board=$bid  msg=$(printf '%s' "$err" | tr '\n' ' ' | cut -c1-100)"
+    printf '[teamlead] board: %s\n' "$err" >> "$TL_STATE/plugin-bug-note" || true
   fi
+}
+
+# GH#32: one heavy row runs at a time. The PreToolUse hooks ask board.py (exit 3 = refuse, the
+# message on stdout); any other outcome (no board, not a heavy row, a crash) lets the call through.
+# Prints the deny JSON and returns 0 when refused. $@ = heavy-check arguments.
+tl_heavy_deny() {
+  local msg rc
+  msg=$(python3 "$BOARD" heavy-check "$@" --claim --project "$TL_PROJECT" 2>&1); rc=$?
+  if [ "$rc" -ne 3 ]; then
+    [ "$rc" -eq 0 ] || tl_event "warn      heavy-check-failed  rc=$rc  msg=$(printf '%s' "$msg" | tr '\n' ' ' | cut -c1-100)"
+    return 1
+  fi
+  [ -n "$msg" ] || return 1
+  tl_event "warn      heavy-refused  msg=$(printf '%s' "$msg" | tr '\n' ' ' | cut -c1-100)"
+  jq -n --arg r "teamlead: $msg" \
+    '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"deny",permissionDecisionReason:$r}}' || return 1
 }
 
 # Stale-base guard. Claude Code's default worktree.baseRef is "fresh": a worker's worktree
@@ -40,7 +61,8 @@ tl_board_call() {
 # worktree naming and cleanup, so tell the worker instead. If the lead's checkout (HEAD of
 # $TL_PROJECT, whichever branch that is) has commits origin/HEAD lacks, print SubagentStart
 # additionalContext carrying the sha and the fast-forward command. No remote, no origin/HEAD,
-# nothing ahead, or any git error: print nothing. Never fails the hook.
+# nothing ahead, or any git error: print nothing. Never fails the hook. Prints the TEXT only:
+# the SubagentStart case builds the one JSON (GH#32: the standing constraints share it).
 tl_stale_base_note() {
   local head msg
   sbgit() { git -C "$TL_PROJECT" "$@" 2>/dev/null; }
@@ -50,7 +72,7 @@ tl_stale_base_note() {
   sbgit merge-base --is-ancestor "$head" refs/remotes/origin/HEAD && return 0
   msg="The lead's checkout has commits origin lacks, so a fresh worktree may start on a stale base. Before anything else run: git merge-base --is-ancestor $head HEAD || git merge --ff-only $head
 If that cannot fast-forward in a fresh worktree (no commits of its own yet), stop and report it to the lead instead of working. A worker that already has its own commits on its branch skips the command and carries on: the lead checks behind-main when it returns."
-  jq -n --arg c "$msg" '{hookSpecificOutput:{hookEventName:"SubagentStart",additionalContext:$c}}' || true
+  printf '%s' "$msg"
 }
 
 # T65: is this SubagentStop a pause rather than the worker's final return?
@@ -280,6 +302,9 @@ Or say \"here\" to continue in this session." \
         exit 0
       fi
     fi
+    # GH#32: a heavy row does not start while another heavy row runs (or was dispatched a moment ago).
+    bid=$(tl_brief_board "$(tl_json .tool_input.prompt)")
+    if [ -n "$bid" ] && tl_heavy_deny --board "$bid"; then exit 0; fi
     [ -n "${nontl:-}" ] && tl_track_pend "$at"
     desc=$(tl_json .tool_input.description | tr '\n' ' ' | cut -c1-100)
     tl_event "dispatch  agent=$at  prompt=$(tl_json .prompt_id)  desc=$desc"
@@ -334,6 +359,8 @@ Or say \"here\" to continue in this session." \
     [ -n "$to" ] || exit 0
     # Only count it if that id is one of ours, i.e. it appears in our own ledger.
     grep -q "id=$to" "$TL_EVENTS" 2>/dev/null || exit 0
+    # GH#32: waking the worker of a returned heavy row starts that row again.
+    if tl_heavy_deny --worker "$to"; then exit 0; fi
     sm=$(tl_json .tool_input.summary | tr '\n' ' ' | cut -c1-100)
     # D1: tag with the hook's session_id where present, appended last so
     # board.py's `id=`/`agent=` field parsing is unaffected.
@@ -358,8 +385,15 @@ Or say \"here\" to continue in this session." \
     # has no worker yet) via PostToolUse, so this is a harmless no-op then.
     tl_board_call "$(tl_json .agent_id)" "" worker-start --id "$(tl_json .agent_id)"
     # Last, and the only stdout this event prints: everything above is silent (board.py's
-    # stdout is discarded in tl_board_call), so the JSON stays the whole of stdout.
-    tl_stale_base_note || true
+    # stdout is discarded in tl_board_call), so the JSON stays the whole of stdout. One
+    # additionalContext carries both notes (GH#32); either may be absent.
+    ctx=$(tl_stale_base_note || true)
+    cn=$(tl_constraints_text "$TL_DIR")
+    [ -n "$cn" ] && ctx="${ctx:+$ctx
+
+}Standing constraints from the user for this whole run (the lead's .claude/teamlead/constraints.md). They apply to you too, whatever your brief says:
+$cn"
+    [ -n "$ctx" ] && { jq -n --arg c "$ctx" '{hookSpecificOutput:{hookEventName:"SubagentStart",additionalContext:$c}}' || true; }
     ;;
   SubagentStop)
     at=$(tl_json .agent_type)

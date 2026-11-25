@@ -46,6 +46,20 @@ case "$src" in
         n=$(printf '%s' "$ids" | wc -w | tr -d ' ')
         echo "[teamlead] Closed out $n worker(s) from a previous session: $ids — they never reported back."
       fi
+      # GH#32: a resume keeps the session id, so the sweep above skips this session's own workers:
+      # their rows stay `running`. Notice only (no requeue: a worktree may hold uncommitted work),
+      # and only on resume (workers survive a compact; startup/clear keep their old behaviour). The
+      # boundary is this hook's own start, so a worker the lead wakes with SendMessage afterwards
+      # is a fresh start line, not an orphan, and a later resume after another kill lists it again.
+      # Liveness is not probed: the ledger only knows a start with no stop since.
+      if [ "$src" = "resume" ]; then
+        python3 "$BOARD" orphans --session "$sid" --before "$(tl_now)" --project "$TL_PROJECT" 2>/dev/null \
+          | while read -r orow oagent ostart oage; do
+              [ -n "$oagent" ] || continue
+              oold=""; [ "$oage" = aged-out ] && oold=", over four hours ago"
+              echo "[teamlead] Row $orow is still running on the board, but its worker $oagent (started $ostart$oold, no stop since) did not survive the restart or cannot be confirmed alive. Nothing was changed: its worktree may hold uncommitted work. Either wake it with SendMessage to $oagent, or requeue the row: python3 $BOARD forget $oagent --project \"$TL_PROJECT\""
+            done
+      fi
     fi
     ;;
 esac

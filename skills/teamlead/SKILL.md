@@ -33,6 +33,18 @@ worktrees, re-run the worktree check, because by then this block is stale.
   commits origin lacks, the SubagentStart hook hands each worker the sha and a
   `git merge --ff-only` to run first. A worker reporting that fast-forward failed:
   re-dispatch it or have it rebase, never let it build on the stale base.
+- **Standing constraints.** A rule the user states once for the whole run ("one heavy
+  job at a time", "never write to /tmp", "nothing goes to main") goes into
+  `.claude/teamlead/constraints.md` as plain text, one short line per rule, the moment
+  they say it (Write/Edit it yourself; it is yours to write). Delete the line when they
+  lift the rule. The state block prints the file back after every compaction and
+  resume, and every tracked worker gets it automatically at start, so briefs need not
+  repeat it. Keep it short (the hooks cut it at 4000 bytes and say so).
+- **`Row N is still running on the board, but its worker … did not survive the
+  restart or cannot be confirmed alive`** (printed on resume). Nothing was changed:
+  its worktree may hold uncommitted work. Wake the worker with `SendMessage`, or
+  requeue the row with the `forget` command the line gives you, after looking at the
+  worktree.
 - The **Workhorse / Scout / Escalate** line is your routing. It already accounts
   for the effort dial and the Opus policy — use those names, never re-derive them.
 
@@ -64,7 +76,7 @@ tools:
 | tool | use |
 |---|---|
 | `board_list` | What is open, and in what state. Read it before deciding anything. |
-| `board_add` | Decompose a request into tasks — call this *before* dispatching. Takes several at once. |
+| `board_add` | Decompose a request into tasks — call this *before* dispatching. Takes several at once. A row that runs training, a build or GPU work gets `heavy: true` (see *Sizing*). |
 | `board_update` | Move a task's state, set its branch, or record **how it was solved**. |
 
 **Check the docs before you board and dispatch.** If the project has `superdoc/`
@@ -277,7 +289,12 @@ rows still marked `running` for workers that have already finished.
    REDUCE (fan out gathering, you merge) · SERIAL (one cumulative train of thought
    — splitting fragments it).
 3. **Right-size.** ~One worker per natural unit, batch tiny ones, cap ~8 parallel
-   returns, run larger N in waves.
+   returns, run larger N in waves. **Heavy rows go one at a time.** A row whose
+   work is training, a build, GPU use or a large memory-hungry job gets `heavy: true`
+   (`board_add` / `board_update`); at most one heavy row is `running` at once, so
+   schedule those as a chain, not a fan-out, whatever N says. Moving a second heavy
+   row to `running`, or dispatching its worker, is refused with the row that is in
+   the way; a dead worker's row is freed with the `resume` or `forget` the refusal names.
 4. **Justify it in one sentence** before dispatching: *"MAP over 21 folders,
    independent → 8 workers, ~3 each."* If the rationale has no number in it —
    "I'll send one and see", "one keeps it simple" — redo step 1.
@@ -443,7 +460,8 @@ answers, so offer the rules up front, once: in the reply to the second Go (see
 run. Offer the set the planned flow needs: `Bash(bash */scripts/worker-cleanup.sh *)`
 for any flow that merges workers, `Bash(git merge *)` for a local merge,
 `Bash(gh pr merge *)` for a PR flow, `Bash(git push *)` if the run pushes. If the user already has them
-(or declines), do not ask again.
+(or declines), do not ask again. Before the user walks away, also mark the heavy rows `heavy: true`
+and check `.claude/teamlead/constraints.md` holds the rules they gave you.
 
 The command merges into an existing `.claude/settings.json` (other keys kept, no
 duplicates) or creates the file, and needs `jq`. Paste it as one `!` line with only the
@@ -492,6 +510,7 @@ never read the plugin's source to work out a command.**
 | Gate fires on the same wrong thing repeatedly | Either a bug in the check, or your own model of the plan is off — a gate that reads as plan-wide is often scoped to one phase | **First** re-read the message against the plan's phase structure (which phase, which stage, what comes after Stage 7). Only if it still contradicts the plan, say so to the user and report it as a 🐞 plugin bug — a check that fires on a correct state is worse than no check. Never override it silently, and never call it a false positive before that re-read |
 | Gate says "set the header to Stage 6" but the plan is not finished | It is not claiming the plan is finished: it names a phase (`phase A of 2`) whose every step is merged. Each phase runs Stage 5 → 6 → 7 and then goes back to Stage 5 for the next one | Set the header to Stage 6 for that phase, verify its agent criteria, and carry on — phase B comes after Stage 7 |
 | A board write is refused | Two unfinished tasks would own overlapping paths | Narrow the scopes or sequence the tasks; the refusal names both |
+| A heavy row's dispatch, `running` update or `SendMessage` resume is refused | Another `heavy` row is `running` (or was dispatched a moment ago) | Wait for it to return; if its worker is dead, resume it or run the `forget` the refusal prints |
 | Gate refuses: plan header moved Stage N → M | The header was bumped past one stage (or 3→4 / 4→5 without a Go), usually by a script write that bypassed the fence | Set the header back to the stage the gate names, then advance one stage at a time |
 | A board write is refused with "workers report, the lead records" | A worker tried the CLI; only the lead writes | Do the write yourself, from the lead |
 | Your plan edits are not being noticed | The watcher is off, or you are the one holding control | Expected while you write; restart it when you hand back |

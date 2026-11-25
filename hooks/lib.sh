@@ -166,6 +166,20 @@ tl_track_claim() {
   [ -n "$got" ]
 }
 
+# GH#32: the user's standing rules for the whole run, written by the lead into
+# <teamlead dir>/constraints.md (the MAIN checkout's, never a worker's worktree). Prints the text,
+# capped at TL_CONSTRAINTS_MAX bytes with a visible note when cut; nothing for a missing or blank
+# file. state.sh prints it to the lead (every SessionStart), SubagentStart hands it to workers.
+TL_CONSTRAINTS_MAX=4000
+tl_constraints_text() {
+  local f="$1/constraints.md" n
+  [ -f "$f" ] && grep -q '[^[:space:]]' "$f" 2>/dev/null || return 0
+  n=$(wc -c < "$f" 2>/dev/null) || return 0
+  head -c "$TL_CONSTRAINTS_MAX" "$f" 2>/dev/null
+  [ "${n:-0}" -gt "$TL_CONSTRAINTS_MAX" ] && printf '\n[constraints.md truncated: the file is %s bytes and only the first %s are shown; shorten it]\n' "$n" "$TL_CONSTRAINTS_MAX"
+  return 0
+}
+
 # Block the turn with a message (Stop/PreToolUse deny both read stderr).
 tl_block() { printf '%s\n' "$*" >&2; exit 2; }
 
