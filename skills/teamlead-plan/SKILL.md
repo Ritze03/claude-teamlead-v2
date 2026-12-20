@@ -141,7 +141,7 @@ Instead, end every turn that changes the plan (and the first one after a stage c
 *"Type Go, I think we're about there"* — it becomes the banned question again.
 A static line is not you judging readiness; it is the command staying visible.
 
-**`gate.sh` checks it, on turns that moved the plan.** It reads the transcript at
+**`gate.sh` checks it, on turns that moved the plan.** It reads your last message at
 Stop; at stages 1–4, a turn that **changed the plan file** — or is the first one
 after a stage change — and whose last line is not this exact text is blocked. The gate
 compares the plan's hash and stage with what the previous Stop recorded

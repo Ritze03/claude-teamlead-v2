@@ -4,6 +4,14 @@ Newest first. One line per change, commit id at the end.
 
 Versioning: every push that changes what users get bumps `.claude-plugin/plugin.json` and adds an entry here.
 
+## 2.13.2 — 2026-12-20
+
+The plan-mode footer check no longer blocks a correctly footered turn when the transcript lags behind the Stop hook (#36).
+
+- Fix (#36): Stop gate check 4 took the turn's last line from the last `assistant` entry of the file at `transcript_path`. When that entry was not yet written at Stop (a lag is the likely cause, not confirmed), it judged an older entry, often a tool_use or thinking entry with no text, so the last line was empty and a footered turn was blocked ("end the turn with the fixed line"), three times in one session. The check now reads `last_assistant_message` from the hook input, as check 4b already did, and falls back to the transcript only when that field is missing or empty. The comparison stays byte-exact (trailing whitespace is stripped first, as before), so a paraphrase or a footer that is not the last line is still blocked. The GH#29 rule (a footer is owed only by a turn that changed the plan or its stage) is unchanged.
+- The plan skill's line on how the gate reads the footer now says the last message, not the transcript.
+- test: 2041 checks.
+
 ## 2.13.1 — 2026-11-25
 
 Rows of a finished plan no longer count as steps of the next plan (#33).

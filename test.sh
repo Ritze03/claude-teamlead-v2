@@ -5102,6 +5102,32 @@ grep -q 'start implementing' $T/gfout && ok "  and it asks for the stage-4 foote
 check "  the next turn at stage 4 with no plan change: exempt" "$(gfev $gftx_no)" 0
 grep -q 'changed the plan file' "$PS2" && ok "skill explains the footer follows plan changes" || bad "skill explains the footer follows plan changes"
 
+echo "== gate.sh: the footer is judged from last_assistant_message, not the lagging transcript (GH#36) =="
+# Plan is at stage 4 here (example-plan). Each case resets .state/plan-footer so a footer is owed.
+F4='Type "Go" if you want me to start implementing.'
+gfmev(){ jq -nc --arg m "$2" --arg t "$1" '{"hook_event_name":"Stop","cwd":"'$gfp'","stop_hook_active":false,"transcript_path":$t,"last_assistant_message":$m}' | "$H/gate.sh" >"$T/gfout" 2>&1; echo $?; }
+gftx_tool=$gfp/tool.jsonl; gtmktx "$gftx_tool" 'earlier text'
+python3 -c 'import json;print(json.dumps({"type":"assistant","message":{"content":[{"type":"tool_use","id":"x","name":"Bash","input":{}}]}}))' >> "$gftx_tool"
+rm -f $gfst/plan-footer
+check "message has the footer, transcript is stale (older text, no footer): exit 0" "$(gfmev $gftx_no $'ok\n\n'"$F4")" 0
+rm -f $gfst/plan-footer
+check "  stale transcript ending on a tool_use-only entry: exit 0" "$(gfmev $gftx_tool $'ok\n\n'"$F4")" 0
+rm -f $gfst/plan-footer
+check "  transcript missing entirely: exit 0" "$(gfmev $gfp/none.jsonl $'ok\n\n'"$F4")" 0
+rm -f $gfst/plan-footer
+check "message without the footer wins over a transcript that has it: exit 2" "$(gfmev $gftx_yes 'Restarted the watcher.')" 2
+rm -f $gfst/plan-footer
+check "  a paraphrase of the footer is still blocked: exit 2" "$(gfmev $gftx_yes $'ok\n\nType Go if you want me to start implementing.')" 2
+rm -f $gfst/plan-footer
+check "footer followed by trailing newlines and spaces: exit 0" "$(gfmev $gftx_no $'ok\n\n'"$F4"$' \n\n  \n')" 0
+rm -f $gfst/plan-footer
+check "footer present but not the last line: exit 2" "$(gfmev $gftx_yes $'ok\n\n'"$F4"$'\nOne more thing.')" 2
+rm -f $gfst/plan-footer
+check "empty last_assistant_message falls back to the transcript (no footer there): exit 2" "$(gfmev $gftx_no '')" 2
+rm -f $gfst/plan-footer
+check "no last_assistant_message and no transcript: skipped, exit 0" "$(echo '{"hook_event_name":"Stop","cwd":"'$gfp'","stop_hook_active":false}' | "$H/gate.sh" >"$T/gfout" 2>&1; echo $?)" 0
+rm -f $gfst/plan-footer
+
 echo "== plan-lint: the lead's reading of a user decision (GH#30) =="
 mkdec(){ printf '# T\n\n> **Stage %s** — x\n\n## Goal\nG\n\n## Context\nC\n\n## Decisions\n- **D1** %b\n\n## Open questions\n*(none)*\n\n### Answered\n\n## Notes from me\n\n' "$1" "$2" > $T/rd.md; "$PL" $T/rd.md >$T/rdout 2>&1; echo $?; }
 RD_UN='keep the architecture — *cheapest.* — *user: "keep it"* · *lead'"'"'s reading (unconfirmed): nothing carried over between runs*'

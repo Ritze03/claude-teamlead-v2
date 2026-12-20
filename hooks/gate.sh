@@ -244,10 +244,15 @@ if [ -n "$plan_stage" ] && [ "$plan_stage" -ge 1 ] && [ "$plan_stage" -le 4 ]; t
   need_footer=1
   [ "$pf_stage" = "$plan_stage" ] && [ "$pf_md5" = "$pf_hash" ] && need_footer=""
   printf '%s %s\n' "$plan_stage" "$pf_hash" > "$TL_STATE/plan-footer" 2>/dev/null
+  # GH#36: judge last_assistant_message from the hook input, which does not depend on
+  # the transcript file. The transcript's final entry can lag behind the Stop hook
+  # (likely cause, not confirmed), so reading it judged an older entry and blocked a
+  # correctly footered turn. The transcript is the fallback when the field is empty.
+  lam=$(tl_json .last_assistant_message)
   tp=$(tl_json .transcript_path)
-  if [ -n "$need_footer" ] && [ -n "$tp" ] && [ -f "$tp" ]; then
-    last_line=$(python3 - "$tp" <<'PYEOF' 2>/dev/null
-import json, sys
+  if [ -n "$need_footer" ] && { [ -n "$lam" ] || { [ -n "$tp" ] && [ -f "$tp" ]; }; }; then
+    last_line=$(TL_LAM="$lam" python3 - "$tp" <<'PYEOF' 2>/dev/null
+import json, os, sys
 path = sys.argv[1]
 last_text = None
 try:
@@ -268,6 +273,7 @@ try:
                     last_text = "".join(parts)
 except Exception:
     pass
+last_text = os.environ.get("TL_LAM") or last_text
 if last_text is None:
     print("")
 else:
@@ -278,7 +284,7 @@ PYEOF
     [ "$last_line" = "$footer" ] || \
       problems+=$'\n'"- plan is at stage $plan_stage: end the turn with the fixed line: $footer"
   fi
-  # transcript_path absent/unreadable: skip silently, nothing to check against.
+  # No last_assistant_message and no readable transcript: skip silently, nothing to check against.
 fi
 
 # 4b. No /clear offer while still asking for the Go. The fresh-context offer
