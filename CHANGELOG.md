@@ -4,6 +4,14 @@ Newest first. One line per change, commit id at the end.
 
 Versioning: every push that changes what users get bumps `.claude-plugin/plugin.json` and adds an entry here.
 
+## 2.13.3 — 2026-12-21
+
+The superdoc leak text now tells the agent how to suppress a false positive even when the findings list is cut, and says a real value may be allow-listed only with the user's explicit approval (#34, #35).
+
+- Fix (#34): the Stop gate shows at most 40 lint lines, so lint's own `hint:`/`fix:`/`note:` lines were cut whenever there were many findings; after a merge with ~124 host path / public IP warnings (mostly versions such as `1.3.0.7` read as IPs) the agent never saw that `meta/leak-allow.txt` exists and left them all. The gate's own text, which the cap cannot cut, now says for every leak finding (error or warning: host path, public IP, private IP, home path, email) that a false positive is suppressed by adding the exact value with a `# reason` to `<doc root>/meta/leak-allow.txt` (the project's real doc root, not a fixed `superdoc/`), and that version-like numbers read as IPs are a common one. Findings that are no leak kind (line references, dangling refs) get no such text.
+- Fix (#35): a real value the docs deliberately record (a LAN host in a private repo's ops docs) could never be allow-listed. Wording and policy only, no change to matching, parsing or severities: a false positive the agent allow-lists itself; a real value only after the user's explicit yes, recorded in the entry as `192.168.1.10  # user-approved 2026-01-01: LAN host, private repo`. Without approval the default is unchanged (placeholder or `.claude/local/`); unsure means real; workers report such a value to the lead, who asks; the user is told the file is committed, so an approved value is public; secrets are never allow-listed. Stated the same way in the gate text, lint's header, error `note:` and warning `hint:`, the superdoc SKILL.md section, playbook Parts 9 and 10, and `docs/enforcement.md`. "Do not ask the user" about ordinary doc findings stays.
+- test: 2049 checks.
+
 ## 2.13.2 — 2026-12-20
 
 The plan-mode footer check no longer blocks a correctly footered turn when the transcript lags behind the Stop hook (#36).

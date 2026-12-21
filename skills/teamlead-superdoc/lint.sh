@@ -26,7 +26,9 @@
 # IP/N, the home-folder or username name, the host-path name) equals an entry, case-sensitive:
 # `Ritze` never silences `Ritze03`, `xRitze` or `Ritze.bak`. No substrings, no patterns. An entry
 # without a `# reason` is not honoured and lint warns. The working-tree file is read in every
-# mode (also --staged, --range, --push); a missing file adds nothing. Never list a real personal value.
+# mode (also --staged, --range, --push); a missing file adds nothing. A false positive an agent adds
+# itself. A REAL personal value (LAN IP, home name) only after the user's explicit yes, with the reason
+# `user-approved YYYY-MM-DD: why`; never on an agent's own judgement. Never a secret.
 set -u
 
 # ---- ALLOWLIST: never a finding. Edit here, nowhere else. ---------------------------------
@@ -554,11 +556,11 @@ printf '%s\n' "$RECORDS" | awk -F'\t' -v FILTER="$FILTER" -v FILES="$FILES_SET" 
     for (i = 1; i <= nw; i++) print W[i]
     if (ne) {
       print "fix: replace each flagged value with a placeholder ($HOME, <host>, <user>, <ip>, ...) and move anything future agents need to .claude/local/ (untracked; never put a secret there or anywhere in the repo)."
-      print "note: a false positive (a version string read as an IP, a public handle)? Add the exact flagged value with a reason to " DOC "/meta/leak-allow.txt as `value  # why it is not a leak`; it matches that whole value only. Never add a real personal value there (real email, private username, private IP or host): remove it from the doc instead; when unsure, do not add it and treat the value as real."
+      print "note: a false positive (a version string read as an IP, a public handle)? Add the exact flagged value with a reason to " DOC "/meta/leak-allow.txt as `value  # why it is not a leak`; it matches that whole value only. A real value (real email, private username, private IP or host) is not yours to add: use a placeholder, or ask the user (the lead, if you are a worker) whether to allow-list it; only after an explicit yes add it with the reason `user-approved YYYY-MM-DD: why` (the file is committed, so the value is public). Unsure if it is real: treat it as real. Never a secret."
       print "note: `superdoc-lint: allow` on a line skips it. It is for true false positives only (an example that is not a real value), never for a real value."
       if (incommit) print "fix: a flagged value in a commit is in a local commit: repairing the file does not remove it, and the commit has to be rewritten before pushing. Rewriting history is the user'"'"'s decision, so do not do it yourself: report it to the lead, who tells the user."
     }
-    if (hh) print "hint: write repo-relative paths and placeholders; machine-specific details go to .claude/local/ (playbook Part 4a). A false positive: add the exact value with a reason to " DOC "/meta/leak-allow.txt."
+    if (hh) print "hint: write repo-relative paths and placeholders; machine-specific details go to .claude/local/ (playbook Part 4a). A false positive (a version a.b.c.d read as an IP): add the exact value with a reason to " DOC "/meta/leak-allow.txt. A real value: placeholder, or ask the user first."
     if (hl) print "hint: reference code by symbol (file:symbol), not by line number; line numbers go stale (playbook Part 8)."
     if (hk) print "hint: an entry in " DOC "/meta/leak-allow.txt is `value  # reason`; without the reason it is not honoured."
     if (hd) print "hint: a dangling @-ref loads nothing: fix the path or remove the reference."

@@ -454,10 +454,14 @@ if tl_superdoc_wired "$TL_PROJECT"; then
           sd_msg="- superdoc: the merge brought in doc findings (shown once, in files it touched). Lint output; it never prints a value:"$'\n'"$(printf '%s\n' "$sd_out" | head -n 40 | sed 's/^/    /')"
           [ "$sd_n" -gt 40 ] && sd_msg+=$'\n'"    ... and $((sd_n - 40)) more line(s) not shown; $sd_lint lists them all (no arguments: the whole tree)"
           if printf '%s\n' "$sd_out" | grep -q ': error: '; then
-            sd_msg+=$'\n'"  An error means a leak got past the commit hooks. Repair it now (placeholder in the file; anything useful moves to .claude/local/) and do not push until lint is clean. If the value is already in a commit, repairing the file does not remove it: tell the user that, and whether it was pushed. Rewriting history is theirs to decide."
+            sd_msg+=$'\n'"  An error means a leak got past the commit hooks. Repair it now (placeholder in the file; anything useful moves to .claude/local/; a false positive is allow-listed instead, see below) and do not push until lint is clean. If the value is already in a commit, repairing the file does not remove it: tell the user that, and whether it was pushed. Rewriting history is theirs to decide."
           fi
           if printf '%s\n' "$sd_out" | grep -q ': warn: '; then
             sd_msg+=$'\n'"  Warnings: fix them or leave them on your own judgement (dispatch a repair if it is worth it). The docs are the agents' job: do not ask the user about them."
+          fi
+          # Leak findings (#34, #35): lint's own hint is cut by the 40-line cap, so say it here.
+          if printf '%s\n' "$sd_out" | grep -qE ': (error|warn): (host path|public IP|private IP|home path|email)'; then
+            sd_msg+=$'\n'"  Leak findings: a false positive (a version like 1.3.0.7 read as an IP, an install dir, a public handle) is suppressed by adding the exact value with a \`# reason\` to ${sd_root:-superdoc}/meta/leak-allow.txt; do that yourself, no question to the user. A real value the docs need is the one exception: never add it on your own judgement. Ask the user whether to allow-list it (reason \`user-approved YYYY-MM-DD: ...\`; the file is committed, so the value becomes public wherever the repo is or becomes public) or use a placeholder / .claude/local/. Unsure if it is real: treat it as real. Never allow-list a secret."
           fi
           problems+=$'\n'"$sd_msg"
         fi

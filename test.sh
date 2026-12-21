@@ -981,7 +981,7 @@ done
 check "lint: errors make the exit status 1" "$rc_lf" "1"
 check "lint: a line reference is a warning in architecture/ only" "$(printf '%s\n' "$out_lf" | grep 'line reference' | sed 's/: warn.*//')" "superdoc/architecture/a.md:2"
 printf '%s\n' "$out_lf" | grep -q '^fix: replace each flagged value with a placeholder' && printf '%s\n' "$out_lf" | grep -q '\.claude/local/' && printf '%s\n' "$out_lf" | grep -q 'superdoc-lint: allow.*true false positives only.*never for a real value' && ok "lint: after errors, one fix line (placeholder, .claude/local/) and the allow marker is documented as false-positive-only" || bad "lint: fix lines ($out_lf)"
-check "lint: no message asks the user anything about docs" "$(printf '%s\n' "$out_lf" | grep -ci 'ask the user\|would you\|do you want\|?$')" "0"
+check "lint: no message asks the user anything about docs (the one exception, allow-listing a real value, is the user-approved note)" "$(printf '%s\n' "$out_lf" | grep -v 'user-approved\|ask the user first' | grep -ci 'ask the user\|would you\|do you want\|?$')" "0"
 check "lint: the sentinel value never appears in the output (whole tree)" "$(printf '%s\n' "$out_lf" | grep -c "$SENT\|corp-\|77.66.55")" "0"
 check "lint: no source line is echoed (only path:line: sev: kind)" "$(printf '%s\n' "$out_lf" | grep -vcE '^(superdoc/|CLAUDE.md)[^ ]*:[0-9]+: (error|warn): [A-Za-z ~()@0-9-]+$|^(fix|note|hint): |^superdoc-lint: ')" "0"
 
@@ -1059,7 +1059,11 @@ check "leak-allow: exact email entry suppresses it, another address at the same 
 check "leak-allow: host-path name entry is exact (/mnt/nas allowed, /mnt/nas2 still warns)" "$(printf '%s\n' "$out_la" | grep 'a.md:9:' | sed 's/^[^:]*://')" "9: warn: host path"
 check "leak-allow: the allow file's own reasoned values are not findings, and no warning" "$(printf '%s\n' "$out_la" | grep -c '^superdoc/meta/leak-allow.txt:')" "0"
 check "leak-allow: no value is printed (sentinel, entries)" "$(printf '%s\n' "$out_la" | grep -c "$SENT\|Ritze\|10.4.2")" "0"
-printf '%s\n' "$out_la" | grep -q '^note: .*false positive.*superdoc/meta/leak-allow.txt.*Never add a real personal value' && ok "leak-allow: the error output carries the one-line how-to (exact value + reason, never a real value)" || bad "leak-allow: hint line ($out_la)"
+printf '%s\n' "$out_la" | grep -q '^note: .*false positive.*superdoc/meta/leak-allow.txt.*not yours to add' && ok "leak-allow: the error output carries the one-line how-to (exact value + reason; a real value is not the agent's to add)" || bad "leak-allow: hint line ($out_la)"
+printf '%s\n' "$out_la" | grep -q '^note: .*ask the user.*user-approved YYYY-MM-DD.*committed.*Never a secret' && ok "leak-allow: the error note states the user-approval rule (ask, user-approved reason, committed = public, never a secret)" || bad "leak-allow: approval note ($out_la)"
+UA=$T/ua; mklf $UA; printf '# T\nlan 192.168.1.10 here\ncd /home/Ritze/x\nother 192.168.1.11\n' > $UA/superdoc/features/a.md
+printf '192.168.1.10  # user-approved 2026-01-01: LAN host, private repo\nRitze  # user-approved 2026-01-01: home name, private repo\n' > $UA/superdoc/meta/leak-allow.txt
+check "leak-allow: a '# user-approved 2026-01-01: ...' reason suppresses a private IP and a home path name; another IP is still flagged" "$(lintin $UA 2>&1 | grep ': error: ' | sed 's/^[^:]*://' | tr '\n' ' ')" "4: error: private IP "
 check "leak-allow: without the file nothing extra is allowed (10.4.2.1 flagged)" "$(rm $LA/superdoc/meta/leak-allow.txt; lintin $LA 2>&1 | grep -c 'a.md:[23]: error: private IP')" "2"
 # an entry without a reason is not honoured, and lint warns
 printf '10.4.2.1\nRitze #   \n# comment only\n\n10.4.2.2  # has a reason\n' > $LA/superdoc/meta/leak-allow.txt
@@ -1169,7 +1173,7 @@ printf 'unstaged 10.1.1.1\n' >> $GS/superdoc/features/leak.md
 out_s=$(lintin $GS --staged 2>&1); rc_s=$?
 check "lint --staged: only lines ADDED in the index, with real line numbers (old debt on untouched lines is quiet; unstaged and out-of-tree changes ignored)" "$(printf '%s\n' "$out_s" | grep ': error' | sort | tr '\n' ' ')" "CLAUDE.md:3: error: home path superdoc/features/leak.md:2: error: email superdoc/features/leak.md:5: error: private IP "
 check "lint --staged: exit 1, sentinel and source text never printed" "$rc_s/$(printf '%s\n' "$out_s" | grep -c "$SENT\|corp-\|77.66.55\|olddebt")" "1/0"
-check "lint --staged: no commit is mentioned (it is not a range finding)" "$(printf '%s\n' "$out_s" | grep -c 'commit')" "0"
+check "lint --staged: no commit is mentioned (it is not a range finding)" "$(printf '%s\n' "$out_s" | grep -c '(commit ')" "0"
 check "lint --staged: works from a subdirectory (cwd-relative root)" "$(cd $GS/sub && "$LINT" --staged 2>&1 | grep -c ': error')" "3"
 check "lint --staged: nothing staged is a quiet exit 0" "$(cd $GS && git reset -q && "$LINT" --staged 2>&1; echo rc=$?)" "rc=0"
 # hunk headers: an insert in the middle of a file and an append at the end
@@ -1225,10 +1229,11 @@ check "lint --range works from a linked worktree" "$(cd $T/lgh-wt && git commit 
 
 # --- Step 1 and Part 9 reuse lint.sh -------------------------------------------------------------------------
 grep -q 'lint.sh" --doc "\$DOC" --force-load' "$SD" && ok "SKILL Step 1: the force-load report is lint.sh --force-load" || bad "SKILL Step 1: lint.sh call"
+printf '%s' "$SDN" | grep -q "only on the user's explicit yes" && printf '%s' "$SDN" | grep -q 'user-approved 2026-01-01' && printf '%s' "$SDN" | grep -q 'A worker never asks the user' && printf '%s' "$SDN" | grep -q 'is never allow-listed, approved or not' && ok "SKILL: leak-allow policy (false positive: add it; real value: only on the user's yes, user-approved reason, workers report, secrets never)" || bad "SKILL: leak-allow policy"
 printf '%s' "$SDN" | grep -q 'starting from `lint.sh` output' && ok "SKILL Step 3: audits start from lint.sh output" || bad "SKILL Step 3: lint.sh"
 P9=$(awk '/^## Part 9/{f=1;next} /^## /{f=0} f' "$PB" | tr '\n' ' ' | sed 's/  */ /g')
 P8=$(awk '/^## Part 8/{f=1;next} /^## /{f=0} f' "$PB" | tr '\n' ' ' | sed 's/  */ /g')
-printf '%s' "$P9" | grep -q 'Start from `lint.sh` output' && printf '%s' "$P9" | grep -q 'never the value' && printf '%s' "$P9" | grep -q 'superdoc-lint: allow. is skipped: for a true false positive only, never for a real value' && ok "Part 9: starts from lint.sh, never the value, the allow marker is for false positives only" || bad "Part 9: lint.sh bullet"
+printf '%s' "$P9" | grep -q 'Start from `lint.sh` output' && printf '%s' "$P9" | grep -q 'never the value' && printf '%s' "$P9" | grep -q 'superdoc-lint: allow. is skipped: for a true false positive only, never for a real value' && printf '%s' "$P9" | grep -q "real value goes there only after the user's explicit yes" && ok "Part 9: starts from lint.sh, never the value, the allow marker is for false positives only, a real value only on the user's yes" || bad "Part 9: lint.sh bullet"
 printf '%s' "$P8" | grep -q '`lint.sh` run first' && ok "Part 8: gate starts from lint.sh" || bad "Part 8: lint.sh box"
 printf '%s' "$P9" | grep -q 'lint.sh. lists every entry over ~300 characters' && printf '%s' "$P9" | grep -q 'Keep every entry short' && ok "Part 9: the TERMINOLOGY bullet points at lint.sh and keeps the short-entry-rule check" || bad "Part 9: TERMINOLOGY bullet"
 printf '%s' "$P9" | grep -q 'Identity values of this machine' && ok "Part 9: the identity-values pass stays in the playbook (a script cannot know)" || bad "Part 9: identity pass"
@@ -1395,7 +1400,7 @@ sgleakline >> $G/superdoc/features/a.md; (cd $G && git add superdoc)
 g1=$(sgguard $G 'git commit --no-verify -m leak')
 check "guard: git commit --no-verify with a staged leak is denied" "$(sgverdict "$g1")" "deny"
 check "  the reason names file:line:kind and never the value" "$(printf '%s' "$g1" | jq -r .hookSpecificOutput.permissionDecisionReason | grep -c '^superdoc/features/a.md:3: error: home path$')/$(printf '%s' "$g1" | grep -c "$SENT")" "1/0"
-check "  the reason is a message to the agent, not a question to the user" "$(printf '%s' "$g1" | jq -r .hookSpecificOutput.permissionDecisionReason | grep -ci 'would you\|do you want\|ask the user')" "0"
+check "  the reason is a message to the agent, not a question to the user" "$(printf '%s' "$g1" | jq -r .hookSpecificOutput.permissionDecisionReason | grep -v 'user-approved' | grep -ci 'would you\|do you want\|ask the user')" "0"
 check "guard: the deny JSON has the shape board-fence.sh uses (PreToolUse event name)" "$(printf '%s' "$g1" | jq -r .hookSpecificOutput.hookEventName)" "PreToolUse"
 check "guard: git -C DIR commit, from another cwd, is denied" "$(sgverdict "$(sgguard $T "git -C $G commit --no-verify -m x")")" "deny"
 check "guard: cd DIR && git commit, from another cwd, is denied" "$(sgverdict "$(sgguard $T "cd $G && git commit --no-verify -m x")")" "deny"
@@ -1449,11 +1454,13 @@ check "gate: a commit that touches no doc file is silent" "$(sgstop $S)/$(cat $T
 rc_g=$(sgstop $S)
 check "gate: a merge that brings a warning fires: blocks, names file:line:kind, tells the agent it is theirs to judge, never asks the user" "$rc_g/$(grep -c '^ *superdoc/features/b.md:2: warn: host path$' $T/sgout)/$(grep -c 'do not ask the user' $T/sgout)/$(grep -c "$SENT" $T/sgout)" "2/1/1/0"
 check "  the touched file's findings only: old debt in the untouched file is not in it" "$(grep -c 'old.md' $T/sgout)" "0"
+check "  a leak warning: the gate's own text names superdoc/meta/leak-allow.txt, version-like numbers, and the user-approval rule (ask before allow-listing a real value; the file is committed)" "$(grep -c '^  Leak findings: .*version like .*superdoc/meta/leak-allow.txt.*Ask the user whether to allow-list it.*user-approved.*committed.*Never allow-list a secret' $T/sgout)" "1"
 check "  a warning-only finding carries no 'repair now, do not push' text" "$(grep -c 'got past the commit hooks' $T/sgout)" "0"
 check "  it fires ONCE: the next Stop is silent and the state moved to HEAD" "$(sgstop $S)/$(cat $T/sgout | wc -c | tr -d ' ')/$([ "$(cat $S/.claude/teamlead/.state/superdoc-lint-head)" = "$(cd $S && git rev-parse HEAD)" ] && echo head)" "0/0/head"
 (cd $S && git checkout -qb b3 && printf '# E\n' > superdoc/features/e.md && sgleakline >> superdoc/features/e.md && git add superdoc && git commit -qm e --no-verify && git checkout -q master && git merge -q --no-ff -m m3 b3)
 rc_e=$(sgstop $S)
 check "gate: an error in the merged range says a leak got past the commit hooks: repair now, do not push, and the history rewrite is the user's" "$rc_e/$(grep -c '^ *superdoc/features/e.md:2: error: home path (commit [0-9a-f]*)$' $T/sgout)/$(grep -c 'got past the commit hooks' $T/sgout)/$(grep -c 'do not push' $T/sgout)/$(grep -c "Rewriting history is theirs to decide" $T/sgout)/$(grep -c "$SENT" $T/sgout)" "2/1/1/1/1/0"
+check "  the error text also carries the leak-allow text (a false positive is allow-listed, a real value only on the user's yes)" "$(grep -c 'a false positive is allow-listed instead' $T/sgout)/$(grep -c '^  Leak findings: .*superdoc/meta/leak-allow.txt.*user-approved' $T/sgout)" "1/1"
 check "  and it fires once" "$(sgstop $S)" "0"
 printf '%s\n' deadbeefdeadbeefdeadbeefdeadbeefdeadbeef > $S/.claude/teamlead/.state/superdoc-lint-head
 check "gate: a recorded commit that is not an ancestor resets to HEAD and says nothing" "$(sgstop $S)/$(cat $T/sgout | wc -c | tr -d ' ')/$([ "$(cat $S/.claude/teamlead/.state/superdoc-lint-head)" = "$(cd $S && git rev-parse HEAD)" ] && echo head)" "0/0/head"
@@ -1495,6 +1502,7 @@ check "lint --print-doc-root: derives a non-default doc root from the @-ref in C
 : > $T/sgcalls
 sgmerge $HB bhb1 handbook/features/h.md "# H\nsee /mnt/$SENT/x\n" docs/q.md 'q\n' other/z.md 'z\n'
 check "gate pre-filter: a derived doc root (handbook/) is honoured: its file is linted (and its warning shown), files elsewhere (docs/, other/) are not passed" "$(sgstopfr $HB)/$(grep -- '--files' $T/sgcalls | grep -c 'handbook/features/h.md')/$(grep -- '--files' $T/sgcalls | grep -c 'docs/\|other/')/$(grep -c 'handbook/features/h.md:2: warn: host path' $T/sgout)" "2/1/0/1"
+check "gate: the leak text uses the project's own doc root (handbook/meta/leak-allow.txt), not superdoc/" "$(grep -c '^  Leak findings: .*handbook/meta/leak-allow.txt' $T/sgout)/$(grep -c '^  Leak findings: .*superdoc/meta' $T/sgout)" "1/0"
 
 # the cap: 300 architecture pages with line references
 CP=$T/sgcap; sgmk $CP; mkdir -p $CP/superdoc/architecture; sgstop $CP >/dev/null
@@ -1505,6 +1513,12 @@ check "gate cap: 300 findings show 40 lint lines, then how many more and that li
 check "  and fires once, state advanced" "$(sgstop $CP)/$(sgstate $CP)" "0/head"
 sgmerge $CP bcap2 superdoc/architecture/q1.md '# q\nsee main.py:42\n'
 check "gate cap: a few findings are all shown, with no 'more' line" "$(sgstop $CP)/$(grep -c 'q1.md:2: warn: line reference$' $T/sgout)/$(grep -c 'more line' $T/sgout)" "2/1/0"
+check "gate: warnings that are no leak kind (line references) do not mention leak-allow.txt" "$(grep -c 'leak-allow' $T/sgout)" "0"
+# more than 40 leak warnings: lint's own hint is cut off, the gate's own text still names the allow list (#34)
+LK=$T/sglk; sgmk $LK; sgstop $LK >/dev/null
+lkargs=(); for i in $(seq 1 45); do lkargs+=("superdoc/features/v$i.md" "# v\nlib 1.3.0.$i here\n"); done
+sgmerge $LK blk "${lkargs[@]}"
+check "gate: 45 leak warnings (versions read as public IPs): lint's hint is cut by the cap, the gate text still names superdoc/meta/leak-allow.txt and version-like numbers" "$(sgstop $LK)/$(grep -c '^    \.\.\. and 6 more' $T/sgout)/$(grep -c '^ *hint: ' $T/sgout)/$(grep -c '^  Leak findings: .*a.b.c.d\|^  Leak findings: .*version like' $T/sgout)/$(grep -c 'superdoc/meta/leak-allow.txt' $T/sgout)" "2/1/0/1/1"
 
 # old debt is not re-reported as a leak: errors only for lines added in the merge
 OD=$T/sgod; sgmk $OD

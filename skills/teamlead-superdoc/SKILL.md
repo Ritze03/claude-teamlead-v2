@@ -112,10 +112,24 @@ Ritze     # the project's public GitHub handle
   Blank lines and full-line `#` comments are fine. Lint reads the working-tree file in every
   mode (whole tree, `--files`, `--staged`, `--range`, `--push`, the Stop check); a missing file
   allows nothing extra.
-- **The file is committed with the docs, so every entry is public.** Never add a real personal
-  value (real email, private username, private IP or host name): remove it from the doc instead
-  (placeholder, or `.claude/local/`). If you are unsure whether a value is real, do not add it:
-  report it to the lead, who asks the user.
+- **The file is committed with the docs, so every entry is public** wherever the repo is or
+  becomes public.
+- **A false positive** (not a real value: a version, a public handle) you add yourself, with the
+  reason; no question to the user.
+- **A real value** (real email, private username, LAN IP or host name) is yours to add only on the
+  user's explicit yes. By default replace it with a placeholder, or move it to `.claude/local/`.
+  If the docs genuinely need it (a private repo's ops docs naming LAN hosts), the lead asks the
+  user: allow-list it, or use a placeholder? Say that the file is committed. After a yes, add the
+  entry with the approval in the reason:
+
+  ```
+  192.168.1.10  # user-approved 2026-01-01: LAN host, private repo
+  ```
+
+  A worker never asks the user and never adds such an entry: it reports the value (file, line and
+  kind, not the value) to the lead. Unsure whether a value is real: treat it as real. A secret
+  (password, token, key) is never allow-listed, approved or not. This is the only thing about
+  doc findings the user is asked; everything else stays the agents' job.
 
 ### `/teamlead superdoc map` — the link graph (`map.py`)
 

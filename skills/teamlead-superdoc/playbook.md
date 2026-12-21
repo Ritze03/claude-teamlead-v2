@@ -624,7 +624,9 @@ audit found.)
   `superdoc-lint: allow` is skipped: for a true false positive only, never for a real value.
   A value that keeps tripping it (a version string read as an IP, a public handle) goes on the
   project allow list instead: one line `value  # why it is not a leak` in
-  `<doc-root>/meta/leak-allow.txt` (see SKILL.md, "Suppressing a false positive").
+  `<doc-root>/meta/leak-allow.txt` (see SKILL.md, "Suppressing a false positive"). A real
+  value goes there only after the user's explicit yes (reason `user-approved YYYY-MM-DD: ...`),
+  asked by the lead; the default stays a placeholder, and a worker only reports it.
 - **Link graph:** `python3 <plugin-root>/skills/teamlead-superdoc/map.py --check` lists
   `DANGLING` links (a missing file or a `#anchor` no heading matches) and `ORPHAN` pages (nothing
   links to them). Both are audit findings; fix dangling links by retargeting or removing them,
@@ -727,7 +729,9 @@ widen the scope beyond them. Decide any judgement call yourself from this playbo
   (compare headings and facts of the original against the new pages) *before* cutting the
   original down to its own single topic.
 - **Privacy leak** (a Part 9 finding): replace the value with a placeholder (`<client>`,
-  `<server>`, `<host>`, `$HOME`, or a generic description), automatically. **Move before
+  `<server>`, `<host>`, `$HOME`, or a generic description), automatically (a false positive is
+  allow-listed instead; a real value is never allow-listed by a worker, only after the user's yes via
+  the lead). **Move before
   you replace**, like any trim: a real value that is useful to future agents (how to reach a
   test machine, a local path, a device name) first goes to `.claude/local/<topic>.md`
   (Part 4a: confirm it is git-ignored, and write it through the main checkout's absolute
