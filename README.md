@@ -258,7 +258,7 @@ Open tasks, workers still out, and anything the checks would flag.
 └── .state/          hook-owned, never hand-edited
 ```
 
-All of `.claude/teamlead/` is gitignored, as is `.claude/worktrees/` (the per-worker git worktrees); both are added to the project's `.gitignore` automatically. The rest of `.claude/` is left alone, so `settings.json`, `agents/` and `commands/` stay shareable.
+All of `.claude/teamlead/` is gitignored, as is `.claude/worktrees/` (the per-worker git worktrees); both are added to the project's `.gitignore` automatically, unless git already ignores them. The rest of `.claude/` is left alone, so `settings.json`, `agents/` and `commands/` stay shareable.
 
 Nothing is stored in your home folder. Everything is per project.
 

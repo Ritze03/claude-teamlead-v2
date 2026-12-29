@@ -4,6 +4,14 @@ Newest first. One line per change, commit id at the end.
 
 Versioning: every push that changes what users get bumps `.claude-plugin/plugin.json` and adds an entry here.
 
+## 2.13.4 — 2026-12-29
+
+A worker's auto-compact no longer tells it that it is the lead, and `.gitignore` is left alone when git already ignores teamlead's folders (#37, #38).
+
+- Fix (#38): `tl_ensure_gitignore` only looked for literal lines in `.gitignore`, so a project ignoring `.claude/` through `.git/info/exclude` or `core.excludesFile` had `.claude/teamlead/` and `.claude/worktrees/` appended again on every prompt and session start. It now asks `git check-ignore` and appends only a folder git does not ignore. `.gitignore` is rewritten only when an old-style line is really there, and an appended line no longer glues onto a last line without a newline.
+- Fix (#37): `restore.sh` exits silently, without side effects, when the SessionStart input has an `agent_id`: a worker's own auto-compact fires it too, and printed "You are the lead" plus the state block into the worker. Confirmed with Claude Code 2.1.358 that the payload of a subagent's compaction carries `agent_id`.
+- test: 2067 checks.
+
 ## 2.13.3 — 2026-12-21
 
 The superdoc leak text now tells the agent how to suppress a false positive even when the findings list is cut, and says a real value may be allow-listed only with the user's explicit approval (#34, #35).

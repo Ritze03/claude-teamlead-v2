@@ -6,6 +6,9 @@ set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 source "$HERE/lib.sh"
 tl_init
+# GH#37: a worker's own auto-compact fires SessionStart too. It is not the lead: no
+# lead line, no state block, no side effects (same test as plan-post.sh).
+[ -z "$(tl_json .agent_id)" ] || exit 0
 tl_pin_root
 tl_ensure_gitignore
 

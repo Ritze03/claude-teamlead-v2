@@ -68,25 +68,25 @@ tl_ensure_gitignore() {
   # Ignore the whole teamlead directory, not just the runtime bits: a plan is
   # one person's working state, and a worker that finds a half-made plan
   # sitting in its worktree reads it as instructions.
-  if [ -f "$gi" ]; then
+  # Rewrite only when an old line is really there: grep -v would otherwise add a
+  # missing final newline, changing a file that needs no change.
+  if grep -qxF -e ".claude/teamlead/.state/" -e ".claude/teamlead/board.md" "$gi" 2>/dev/null; then
     local tmp="$gi.tmp.$$"
     grep -vxF -e ".claude/teamlead/.state/" -e ".claude/teamlead/board.md" "$gi" > "$tmp" 2>/dev/null
     mv "$tmp" "$gi"
   fi
-  # F11/D7: exact-match only used to mean a pre-existing equivalent pattern
-  # (".claude/", no trailing slash, a leading "/") got a redundant line appended
-  # underneath it. A whole-.claude entry covers both directories.
-  local pat d
-  for pat in ".claude" ".claude/" "/.claude" "/.claude/"; do
-    grep -qxF "$pat" "$gi" 2>/dev/null && return 0
-  done
-  # Otherwise check each directory on its own, in any of its common spellings,
-  # and append only the missing one(s).
+  # GH#38: ask git, not .gitignore's text: a folder may be ignored through any
+  # spelling, .git/info/exclude or core.excludesFile. `.claude` itself is asked first
+  # because a symlinked one makes the per-folder check fail (exit 128). Any error
+  # falls through to appending.
+  git -C "$TL_PROJECT" check-ignore -q .claude 2>/dev/null && return 0
+  local d
   for d in "teamlead" "worktrees"; do
-    for pat in ".claude/$d" ".claude/$d/" "/.claude/$d" "/.claude/$d/"; do
-      grep -qxF "$pat" "$gi" 2>/dev/null && continue 2
-    done
-    printf '%s\n' ".claude/$d/" >> "$gi"
+    git -C "$TL_PROJECT" check-ignore -q ".claude/$d/x" 2>/dev/null && continue
+    # Never append the same line twice: a .claude/.gitignore negation can override it.
+    grep -qxF ".claude/$d/" "$gi" 2>/dev/null && continue
+    # The newline first, if the last line has none, so the two are not glued together.
+    { [ -z "$(tail -c1 "$gi" 2>/dev/null)" ] || echo; printf '%s\n' ".claude/$d/"; } >> "$gi"
   done
 }
 

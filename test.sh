@@ -54,6 +54,7 @@ check(){ [ "$2" = "$3" ] && ok "$1" || bad "$1 (got $2, want $3)"; }
 
 proj="$T/p"; mkdir -p "$proj/src"; cd "$proj"
 git init -q; git config user.email t@t.t; git config user.name t
+git config core.excludesFile /dev/null   # the gitignore tests must not see the runner's global ignore
 echo a > src/a.py; echo b > src/b.py; git add -A >/dev/null; git commit -qm init
 
 ev() { echo "$1" | "$2" >"$T/out" 2>&1; echo $?; }
@@ -3566,6 +3567,7 @@ git -C $f5p worktree remove --force "$T/wt5" 2>/dev/null
 echo "== F11: tl_ensure_gitignore appends nothing when an existing pattern already covers it =="
 f11p=$T/f11gi; mkdir -p $f11p/.claude/teamlead/.state; : > $f11p/.claude/teamlead/.state/active
 git -C $f11p init -q 2>/dev/null; git -C $f11p config user.email t@t.t; git -C $f11p config user.name t
+git -C $f11p config core.excludesFile /dev/null
 printf '.claude/\n' > $f11p/.gitignore
 cp $f11p/.gitignore "$T/f11gi.before"
 echo '{"hook_event_name":"SessionStart","source":"startup","cwd":"'$f11p'"}' | "$H/restore.sh" >/dev/null 2>&1
@@ -5700,6 +5702,61 @@ check "  nothing was written under the worktree" "$(ls -A $T/g33lw-wt/.claude 2>
 grep -q 'plan_rows' "$ENFDOC" && grep -q 'restamp' "$ENFDOC" && ok "enforcement.md documents the plan stamp and restamp" || bad "enforcement.md documents the GH#33 mechanisms"
 grep -q 'do not rewrite or `touch` it' "$PS2" && ok "plan skill: do not rewrite active-plan mid-plan" || bad "plan skill: do not rewrite active-plan mid-plan"
 # --- GH#33 end
+
+
+# --- GH#37/#38 start
+echo "== GH#38: .gitignore is left alone when git already ignores the folders =="
+# mk38 NAME: fresh active project, cut off from the runner's global ignore file.
+mk38(){ g38=$T/g38-$1; mkdir -p $g38/.claude/teamlead/.state; : > $g38/.claude/teamlead/.state/active
+  git -C $g38 init -q; git -C $g38 config core.excludesFile /dev/null; mkdir -p $g38/.git/info; : > $g38/.git/info/exclude; }
+# run38: both real callers, a prompt (mode.sh) and a session start (restore.sh).
+run38(){ echo '{"hook_event_name":"UserPromptSubmit","cwd":"'$g38'","prompt":"ordinary turn"}' | "$H/mode.sh" >/dev/null 2>&1
+  echo '{"hook_event_name":"SessionStart","source":"startup","cwd":"'$g38'"}' | "$H/restore.sh" >/dev/null 2>&1; }
+both38=$'.claude/teamlead/\n.claude/worktrees/'
+for how in exclude excludesfile; do
+  mk38 $how
+  if [ $how = exclude ]; then echo '.claude/' > $g38/.git/info/exclude
+  else echo '.claude/' > $T/g38-global; git -C $g38 config core.excludesFile $T/g38-global; fi
+  run38
+  [ ! -e $g38/.gitignore ] && ok "$how: no .gitignore is created" || bad "$how: no .gitignore is created"
+  printf 'node_modules/\n' > $g38/.gitignore; cp $g38/.gitignore $T/g38.before; run38
+  cmp -s $T/g38.before $g38/.gitignore && ok "$how: .gitignore byte-identical" || bad "$how: .gitignore byte-identical"
+  printf 'node_modules/' > $g38/.gitignore; cp $g38/.gitignore $T/g38.before; run38
+  cmp -s $T/g38.before $g38/.gitignore && ok "$how: a missing final newline stays missing" || bad "$how: a missing final newline stays missing"
+done
+for hook in mode restore; do
+  mk38 one-$hook; echo '.claude/teamlead/' > $g38/.git/info/exclude
+  if [ $hook = mode ]; then ev '{"hook_event_name":"UserPromptSubmit","cwd":"'$g38'","prompt":"/teamlead"}' "$H/mode.sh" >/dev/null
+  else ev '{"hook_event_name":"SessionStart","source":"startup","cwd":"'$g38'"}' "$H/restore.sh" >/dev/null; fi
+  check "$hook.sh, only teamlead ignored: only worktrees appended" "$(cat $g38/.gitignore 2>/dev/null)" ".claude/worktrees/"
+done
+mk38 other; echo '.claude/worktrees/' > $g38/.git/info/exclude; run38
+check "only worktrees ignored: only teamlead appended" "$(cat $g38/.gitignore 2>/dev/null)" ".claude/teamlead/"
+mk38 nonl; printf 'node_modules/' > $g38/.gitignore; run38
+check "no final newline: appended lines are not glued onto the last line" "$(cat $g38/.gitignore)" "node_modules/"$'\n'"$both38"
+mk38 neg; echo '!*' > $g38/.claude/.gitignore; run38; run38
+check "a .claude/.gitignore negation: each line appended once, not on every turn" "$(cat $g38/.gitignore)" "$both38"
+# .claude as a symlink: git refuses to look beyond it (check-ignore exit 128).
+mk38 link; mv $g38/.claude $g38/real; ln -s real $g38/.claude; run38; run38
+check "symlinked .claude, not ignored (check-ignore errors): appended, once" "$(cat $g38/.gitignore 2>/dev/null)" "$both38"
+rm -f $g38/.gitignore; echo '.claude' > $g38/.git/info/exclude; run38
+[ ! -e $g38/.gitignore ] && ok "symlinked .claude excluded as a whole: no .gitignore" || bad "symlinked .claude excluded as a whole: no .gitignore"
+
+echo "== GH#37: restore.sh says nothing to a worker whose own context compacted =="
+mk38 worker
+echo '/old/root' > $g38/.claude/teamlead/.state/plugin-root
+echo '2026-01-01T00:00:00Z  start     agent=tl-sonnet-high  id=w1' > $g38/.claude/teamlead/.state/events.log
+printf '%s\n' '{"next_id":2,"tasks":[{"id":1,"task":"x","agent":"tl-sonnet-high","owns":["a"],"state":"queued"}]}' > $g38/.claude/teamlead/.state/board.json
+snap38(){ (cd $g38 && find . -path ./.git -prune -o -type f -print | sort | xargs cksum); }
+before38=$(snap38)
+rs38(){ echo '{"hook_event_name":"SessionStart","source":"compact","session_id":"S1","cwd":"'$g38'"'"$1"'}' | "$H/restore.sh" 2>&1; }
+out38=$(rs38 ',"agent_id":"w1","agent_type":"teamlead:tl-sonnet-high"'); rc38=$?
+check "agent_id: exit 0" "$rc38" 0
+check "  no output" "$out38" ""
+check "  no side effects (.gitignore, events.log, plugin-root, board.md)" "$(snap38)" "$before38"
+grep -q 'You are the lead' <<<"$(rs38 '')" && ok "no agent_id: compact still prints the lead line" || bad "no agent_id: compact still prints the lead line"
+grep -q 'You are the lead' <<<"$(rs38 ',"agent_type":"my-agent"')" && ok "agent_type only (a --agent session): prints the lead line" || bad "agent_type only (a --agent session): prints the lead line"
+# --- GH#37/#38 end
 
 
 echo "== test.sh never writes a real project's board, wherever TMPDIR points (2026-11-09 incident) =="
